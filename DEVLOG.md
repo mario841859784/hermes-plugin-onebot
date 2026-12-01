@@ -965,3 +965,45 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 读写并发下每条 @ 恰好被消费一次（锁不变量）；既有用例的 handle_message 桩
 补 `_gateway_accepted = True` 模拟核心 admission 标注。验证记录见汇报。
 版本 1.12.0 → 1.12.1（plugin.yaml / dashboard manifest / PLUGIN_VERSION）。
+
+## 29. 回执表情默认改 289 + 回复完成后撤掉（2026-12-01，v1.13.0）
+
+两项用户可见的调整，沿用 #27/#28 的回执链路，不改动入站、不提 PR 前先确认的钩子：
+
+- **默认表情 178 → 289**：`plugin.yaml::reaction_emoji.default` 与
+  `adapter.py` 的兜底值（含 `int()` 解析失败分支）一起改，三处必须同步，
+  否则 hub 表单显示 289、运行期仍贴 178。
+- **新增 `reaction_clear_after_reply`（bool，默认 `true`）**：最终回复通过
+  `send()` 发出后撤掉这次回执。实现要点：
+  - `_react_to_mention` 成功贴出后把 `chat_id -> (message_id, mono_ts)` 记进
+    `_active_reactions`（仅事件循环线程访问，`_REACTION_MAX_CHATS` 上限淘汰）。
+  - `send()` 的 `is_final` 分支（紧跟 `_recall_loop_buffer`）用
+    `asyncio.create_task(_clear_mention_reaction(chat_id))` 撤掉回执（任务留强
+    引用、done 时移出集合）。**不 await**：撤表情对用户零收益，桥半死时两次
+    3s 超时会把已经送达的 `send()` 拖到 6s，并把取消窗口从毫秒放大到秒级——
+    上层可能据此重发，变成重复回复。interim 不撤。
+  - 撤回时先发 `set_msg_emoji_like` + `set: false`（NapCat / SnowLuma 的扩展
+    惯例），任何失败再退回 LLBot 的 `unset_msg_emoji_like`；两者都失败只记
+    debug，不影响回复。
+  - 同会话新一次 @ 进来时先清上一轮残留：报错/超时没走到 final 的轮次不会把
+    表情永久留在消息上。这一处是 await 的（不在回复路径上），正常轮次因为
+    final 已经 pop 掉记录而直接空转，只有残留场景才会串行多花一次 action 时间。
+  - 线程模型证据：`_on_stream_start` 用
+    `asyncio.run_coroutine_threadsafe(reaction, adapter._reaction_loop)` 把协程
+    调度回适配器事件循环，因此 `_react_to_mention` / `_clear_mention_reaction`
+    与 `send()` 同线程，`_active_reactions` 才能不加锁。
+  - 非入站触发的主动发送（cron、`qq_*` 工具）没有记录，`send()` 里空转。
+
+### 待真机验证
+
+- LLBot 对 `set_msg_emoji_like` 带 `set: false` 的语义**未验证**：它另有独立的
+  `unset_msg_emoji_like`，所以实现做了动作级回退。但如果 LLBot 对带 `set` 的调用
+  返回成功却静默忽略，回退永远不会触发、表情撤不掉——验收时要盯一次「回复送达后
+  表情确实消失」，不能只看 retcode。README 兼容表已按「回退未经真机验证」措辞写。
+
+### 测试
+
+- `k reaction` 定向：新增 4 个用例（final 后撤、interim 不撤、开关关闭不撤、
+  `set:false` 失败回退 `unset_msg_emoji_like`、新 @ 清残留），并把既有断言里
+  的默认表情同步为 289；缓存淘汰用例显式关掉 clear，保持它原本只测 FIFO 的语义。
+- 版本 1.12.1 → 1.13.0（plugin.yaml / dashboard manifest / PLUGIN_VERSION）。
