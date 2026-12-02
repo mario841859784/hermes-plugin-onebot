@@ -1538,7 +1538,7 @@ def test_admin_group_at_bot_slash_becomes_bare_command(monkeypatch) -> None:
     否则核心按 "^/" 判命令，开头多一个 @ 会让整条落到 agent，且斜杠
     正文不包 <user_message> 边界，发送者 qq 丢失（主人被当成陌生人）。
     """
-    adapter = _make_adapter(admin_users=[123456789])
+    adapter = _make_adapter(admin_users=[100001])
     adapter._ws = _FakeWS(adapter)
     captured: list = []
 
@@ -1551,13 +1551,13 @@ def test_admin_group_at_bot_slash_becomes_bare_command(monkeypatch) -> None:
         await adapter._process_message(
             {
                 "message_type": "group",
-                "group_id": 123456789,
-                "user_id": 123456789,
+                "group_id": 900001,
+                "user_id": 100001,
                 "message": [
-                    {"type": "at", "data": {"qq": "123456789"}},
+                    {"type": "at", "data": {"qq": "555"}},
                     {"type": "text", "data": {"text": " /new"}},
                 ],
-                "self_id": 123456789,
+                "self_id": 555,
             }
         )
 
@@ -1568,7 +1568,7 @@ def test_admin_group_at_bot_slash_becomes_bare_command(monkeypatch) -> None:
 
 def test_admin_group_at_other_slash_kept_as_text(monkeypatch) -> None:
     """@别人 的 "/cmd" 不是发给 bot 的命令，保持原样并带身份边界。"""
-    adapter = _make_adapter(admin_users=[123456789], require_mention=False)
+    adapter = _make_adapter(admin_users=[100001], require_mention=False)
     adapter._ws = _FakeWS(adapter)
     captured: list = []
 
@@ -1581,19 +1581,109 @@ def test_admin_group_at_other_slash_kept_as_text(monkeypatch) -> None:
         await adapter._process_message(
             {
                 "message_type": "group",
-                "group_id": 123456789,
-                "user_id": 123456789,
+                "group_id": 900001,
+                "user_id": 100001,
                 "message": [
                     {"type": "at", "data": {"qq": "2090923624"}},
                     {"type": "text", "data": {"text": " /help"}},
                 ],
-                "self_id": 123456789,
+                "self_id": 555,
             }
         )
 
     asyncio.run(run())
     assert captured, "message addressed to someone else is ordinary chat"
-    assert captured[0].text.startswith('<user_message qq="123456789"')
+    assert captured[0].text.startswith('<user_message qq="100001"')
+
+
+def test_admin_group_at_bot_then_other_local_cmd_kept_as_text(monkeypatch) -> None:
+    """@bot @别人 /mode instant 剥完自身 @ 后仍带别人的 @，不能触发本地命令。"""
+    adapter = _make_adapter(admin_users=[100001])
+    adapter._ws = _FakeWS(adapter)
+    captured: list = []
+    local_calls: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    async def fake_local_command(*args, **kwargs):
+        local_calls.append((args, kwargs))
+        return "should not run"
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+    monkeypatch.setattr(adapter, "_handle_local_command", fake_local_command)
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "group",
+                "group_id": 900001,
+                "user_id": 100001,
+                "message": [
+                    {"type": "at", "data": {"qq": "555"}},
+                    {"type": "at", "data": {"qq": "777"}},
+                    {"type": "text", "data": {"text": " /mode instant"}},
+                ],
+                "self_id": 555,
+            }
+        )
+
+    asyncio.run(run())
+    assert local_calls == [], "@bot @别人 /mode instant must not invoke local command"
+    assert len(captured) == 1
+    assert captured[0].text.startswith('<user_message qq="100001"')
+    assert "@777 /mode instant" in captured[0].text
+    assert "[受限用户" not in captured[0].text
+
+
+def test_reaction_mention_queue_skips_gateway_slash_command(monkeypatch) -> None:
+    """reaction_on_mention 开启时，网关原生命令不入 _pending_mentions，普通 @ 照常入队。"""
+    adapter = _make_adapter(admin_users=[100001], reaction_on_mention=True)
+    adapter._ws = _FakeWS(adapter)
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        ev._gateway_accepted = True
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "group",
+                "group_id": 900002,
+                "user_id": 100001,
+                "message_id": 1001,
+                "message": [
+                    {"type": "at", "data": {"qq": "555"}},
+                    {"type": "text", "data": {"text": " /new"}},
+                ],
+                "self_id": 555,
+            }
+        )
+        assert adapter._pending_mentions == {}
+
+        await adapter._process_message(
+            {
+                "message_type": "group",
+                "group_id": 900002,
+                "user_id": 100001,
+                "message_id": 1002,
+                "message": [
+                    {"type": "at", "data": {"qq": "555"}},
+                    {"type": "text", "data": {"text": " 你好"}},
+                ],
+                "self_id": 555,
+            }
+        )
+
+    asyncio.run(run())
+    assert len(captured) == 2
+    assert captured[0].text == "/new"
+    queue = list(adapter._pending_mentions.get("group:900002", ()))
+    assert len(queue) == 1
+    assert queue[0][0] == 1002
 
 
 def test_strip_self_at_prefix_unit() -> None:

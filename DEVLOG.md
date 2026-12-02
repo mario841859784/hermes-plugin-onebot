@@ -995,3 +995,5 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
   （2 条旧 e2e + 3 条 `test_dashboard_config_*` 因核心
   `hermes_cli.plugins_settings._field_type` 缺失，非本次引入）。
   `/ver` 断言随版本更新至 v1.14.0。
+
+**交叉审核修复**：① 管理员本地命令探测（`_probe`）不再用正则剥任意 `@\d+`，改为 `text.lstrip()`——上方 `_strip_self_at_prefix` 已剥掉自身 `@`，避免 `@bot @别人 /mode instant` 误剥别人的 `@` 而误触发本地命令；② `reaction_on_mention` 入队条件补 `and not event.get_command()`，网关原生命令不触发模型流，不再污染 `_pending_mentions` 导致后续 `@` 回执错位。补 2 条回归用例并顺手消除既有两条 admin 群 `@` 用例的 ID 撞号：定向 `-k "admin or strip_self or member_slash or boundary or wrap or reaction or mention"` → **47 passed**；全量 **242 passed, 1 skipped, 5 failed**（失败集合与上述 5 条存量完全一致）。
