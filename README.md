@@ -305,6 +305,13 @@ Admins get a few local slash commands handled inside the adapter (anything else 
 
 `/ocr` needs the image to still exist in the temp media dir (6-hour TTL cleanup applies).
 
+Slash commands still work when the bot is @-mentioned in a group: a leading
+`@<bot>` mention in an admin's message is stripped so the command starts at
+position 0 and the gateway core dispatches it natively (`@<bot> /new` opens a
+new session without ever reaching the model). Other users' mentions are left
+untouched; if nothing remains after stripping (bare `@<bot>`) the original text
+is kept.
+
 ### Friend request / group invite approval
 
 Incoming OneBot `request` events (`request_type=friend`, or `request_type=group` with
