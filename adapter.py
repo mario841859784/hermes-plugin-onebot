@@ -1989,6 +1989,21 @@ class OneBotAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.debug("[onebot] mention reaction clear failed: %s", e)
 
+    def _schedule_reaction_clear(self, chat_id: str) -> None:
+        """回复送达后调度撤 @ 回执表情（fire-and-forget，仅本会话有记录时）。
+
+        用 task 而不是 await：撤表情对用户零收益，桥半死时两次 3s 超时会把
+        已送达的 send() 拖到 6s，还会把取消窗口放大到秒级（上层可能据此重发，
+        变成重复回复）。任务只吞异常，失败只记 debug。本会话没有挂着的回执
+        （非入站触发的主动发送如 cron / qq_* 工具、或 final 已撤过）时直接
+        空转——按 chat_id 精确判定，其他会话的挂起回执不触发空转任务。
+        """
+        if chat_id not in self._active_reactions:
+            return
+        task = asyncio.create_task(self._clear_mention_reaction(chat_id))
+        self._reaction_clear_tasks.add(task)
+        task.add_done_callback(self._reaction_clear_tasks.discard)
+
     def _strip_self_at_prefix(self, text: str) -> str:
         """剥掉文本开头指向 bot 自身的 @ 提及（含紧跟的空白）。
 
@@ -2985,6 +3000,10 @@ class OneBotAdapter(BasePlatformAdapter):
                         # t2i 结果发送完成后撤回原 interim（合并转发已在内容前发出）
                         if is_final:
                             await self._recall_loop_buffer(chat_id)
+                            # t2i 卡片同样是最终回复：与主文本 final 出口同语义，
+                            # 撤掉这次 @ 的收据表情（I-1：此前在此提前 return
+                            # 不调度，长回复默认走 t2i 时回执表情会滞留）。
+                            self._schedule_reaction_clear(chat_id)
                         return SendResult(
                             success=True, message_id=str(mid) if mid is not None else None
                         )
@@ -3036,14 +3055,8 @@ class OneBotAdapter(BasePlatformAdapter):
             if is_final:
                 await self._recall_loop_buffer(chat_id)
                 # 回复已送达：撤掉这次 @ 的收据表情（reaction_clear_after_reply）。
-                # 非入站触发的主动发送（cron / qq_* 工具）没有记录，这里直接空转。
-                # 用 task 而不是 await：撤表情对用户零收益，桥半死时两次 3s 超时
-                # 会把已送达的 send() 拖到 6s，还会把取消窗口放大到秒级（上层可能
-                # 据此重发，变成重复回复）。任务只吞异常，失败只记 debug。
-                if self._active_reactions:
-                    task = asyncio.create_task(self._clear_mention_reaction(chat_id))
-                    self._reaction_clear_tasks.add(task)
-                    task.add_done_callback(self._reaction_clear_tasks.discard)
+                # 非入站触发的主动发送（cron / qq_* 工具）没有记录，调度器直接空转。
+                self._schedule_reaction_clear(chat_id)
             return SendResult(success=True, message_id=last_message_id)
         except asyncio.CancelledError:
             raise

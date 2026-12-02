@@ -1347,11 +1347,18 @@ def test_final_send_returns_before_slow_clear_finishes() -> None:
             adapter.send("group:888", "最终回复", metadata={"notify": True}), timeout=1.0,
         )
         assert result.success
-        # send() 返回时撤表情还卡在桥上：贴 + 发消息都做过，唯独没有撤的调用
-        assert [c[0] for c in calls] == ["set_msg_emoji_like", "send_msg"]
+        # send() 已返回且未被撤表情阻塞：release 未放行，clear 任务最多执行到
+        # 发出请求即挂在 release.wait() 上，不可能在 run() 存活期间完成。
+        # 不在 send() 返回处断言 calls 的精确内容——clear 任务由 create_task
+        # 调度，其第一步（记录请求）是否先于观察点执行取决于事件循环内部时序
+        # （py3.11 wait_for 把 send 包装成子 Task，撤回任务先于 waiter 释放被
+        # 调度），这是调度细节而非产品语义。
         assert calls[0][1] == {"message_id": 42, "emoji_id": "289"}
-        # 撤表情任务还没真正发出请求（记录由任务内部 pop）
+        assert "send_msg" in [c[0] for c in calls]
+        # 撤表情请求最终发出（且严格晚于 send_msg），记录已清空
         await asyncio.wait_for(clear_started.wait(), timeout=1.0)
+        assert [c[0] for c in calls] == ["set_msg_emoji_like", "send_msg", "set_msg_emoji_like"]
+        assert calls[-1][1] == {"message_id": 42, "emoji_id": "289", "set": False}
         assert adapter._active_reactions == {}
 
     asyncio.run(run())
@@ -1367,6 +1374,53 @@ def test_final_send_returns_before_slow_clear_finishes() -> None:
     assert calls[-1] == (
         "set_msg_emoji_like", {"message_id": 42, "emoji_id": "289", "set": False},
     )
+
+
+def test_final_send_t2i_card_schedules_reaction_clear(monkeypatch) -> None:
+    """I-1：final 走 t2i 卡片出口时同样调度撤 @ 回执表情（与主文本出口同语义）。
+
+    渲染桩必须成功：渲染失败会回退主文本路径，那条路径本来就调度撤表情，
+    测不到 t2i 出口本来的缺口。
+    """
+    from onebot_platform import adapter as adapter_mod
+
+    def fake_render(text: str, title=None) -> bytes:
+        return b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", fake_render)
+    adapter = _make_adapter(
+        reaction_on_mention=True, reaction_emoji=289, text_image_threshold=10,
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        result = await asyncio.wait_for(
+            adapter.send(
+                "group:888", "长到必须走 t2i 卡片的最终回复" * 3,
+                metadata={"notify": True},
+            ),
+            timeout=1.0,
+        )
+        assert result.success
+        # 确认走的是 t2i 卡片路径（send_msg 首段 image），不是渲染失败回退的文本
+        assert ws.sent[1]["action"] == "send_msg"
+        assert ws.sent[1]["params"]["message"][0]["type"] == "image"
+        # final 送达后撤表情被调度（修复前 t2i 出口提前 return，永远不撤）
+        if adapter._reaction_clear_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(adapter._reaction_clear_tasks)), timeout=1.0,
+            )
+        assert [p["action"] for p in ws.sent] == [
+            "set_msg_emoji_like", "send_msg", "set_msg_emoji_like",
+        ]
+        assert ws.sent[-1]["params"] == {
+            "message_id": 42, "emoji_id": "289", "set": False,
+        }
+        assert adapter._active_reactions == {}
+
+    asyncio.run(run())
 
 
 
