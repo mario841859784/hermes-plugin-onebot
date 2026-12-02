@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -632,6 +633,7 @@ def test_quote_reply_fetches_original_text_and_image(monkeypatch) -> None:
     captured: list = []
 
     async def fake_handle_message(ev):
+        ev._gateway_accepted = True  # 模拟核心 base.handle_message 的 admission 标注
         captured.append(ev)
 
     adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
@@ -720,6 +722,7 @@ def _capture_handle_message(adapter: OneBotAdapter) -> list:
     captured: list = []
 
     async def fake_handle_message(ev):
+        ev._gateway_accepted = True  # 模拟核心 base.handle_message 的 admission 标注
         captured.append(ev)
 
     adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
@@ -833,6 +836,538 @@ def test_reply_cq_string_path_matches_array_semantics(monkeypatch) -> None:
         )
     )
     assert len(captured) == 1, "explicit @ must keep working alongside tightened replies"
+
+
+# ---------------------------------------------------------------------------
+# Opt-in group @ reactions (on_stream_start ContextVar snapshots)
+# ---------------------------------------------------------------------------
+
+
+class _ReactionHookContext:
+    def __init__(self):
+        self.platform = {}
+        self.hooks = {}
+        self.tools = {}
+
+    def register_platform(self, **kwargs):
+        self.platform = kwargs
+
+    def register_hook(self, name, callback):
+        self.hooks[name] = callback
+
+    def register_tool(self, **kwargs):
+        self.tools[kwargs["name"]] = kwargs
+
+
+def _register_reaction_plugin(monkeypatch, *, extra=None, settings=None):
+    from hermes_cli import config as config_mod
+    from onebot_platform import adapter as adapter_mod
+
+    config = PlatformConfig(enabled=True, extra=extra or {})
+    monkeypatch.setattr(
+        config_mod, "load_config_readonly",
+        lambda: {
+            "platforms": {"onebot": {"extra": config.extra}},
+            "plugins": {"entries": {"onebot-platform": {"settings": settings or {}}}},
+        },
+    )
+    monkeypatch.setattr(adapter_mod, "_LIVE_ADAPTERS", [])
+    ctx = _ReactionHookContext()
+    adapter_mod.register(ctx)
+    return ctx, config
+
+
+def _reaction_mention_event(message_id=42):
+    event = _group_reply_event(
+        [
+            {"type": "at", "data": {"qq": "123456789"}},
+            {"type": "text", "data": {"text": "在吗"}},
+        ],
+        raw="[CQ:at,qq=123456789] 在吗",
+    )
+    event["message_id"] = message_id
+    return event
+
+
+async def _fire_reaction_stream_start(callback, *, iteration=1, **session):
+    from contextvars import copy_context
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    tokens = set_session_vars(**{
+        "platform": "onebot", "chat_id": "group:888888",
+        "chat_type": "group", "message_id": "42", **session,
+    })
+    try:
+        snapshot = copy_context()
+    finally:
+        clear_session_vars(tokens)
+    # Match the core's synchronous worker, after the live session is cleared.
+    result = await asyncio.to_thread(
+        snapshot.run, callback, iteration=iteration, surface="cli",
+        telemetry_schema_version=1,
+    )
+    assert result is None
+    # Let the thread-safe submission create and run its task on the owning loop.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("extra,settings,enabled,emoji", [
+    ({}, {}, False, 289),
+    ({"reaction_on_mention": False}, {}, False, 289),
+    ({"reaction_on_mention": True, "reaction_emoji": 66}, {}, True, 66),
+    ({"reaction_on_mention": True, "reaction_emoji": 66},
+     {"reaction_on_mention": False, "reaction_emoji": 128}, False, 128),
+    ({"reaction_on_mention": False, "reaction_emoji": 66},
+     {"reaction_on_mention": True}, True, 66),
+    ({}, {"reaction_on_mention": True}, True, 289),
+    ({"reaction_on_mention": True, "reaction_emoji": "invalid"}, {}, True, 289),
+])
+def test_reaction_hook_registration_and_settings_priority(
+    monkeypatch, extra, settings, enabled, emoji,
+) -> None:
+    """Disabled means zero stream hooks, even before the factory is invoked."""
+    ctx, config = _register_reaction_plugin(monkeypatch, extra=extra, settings=settings)
+    assert set(ctx.hooks) == ({"on_stream_start"} if enabled else set())
+    assert "set_msg_emoji_like" not in ctx.tools
+    adapter = ctx.platform["adapter_factory"](config)
+    assert adapter._reaction_on_mention is enabled
+    assert adapter._reaction_emoji == emoji
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_reaction_on_stream_start_uses_group_mention_snapshot(monkeypatch, structured) -> None:
+    """Both parsing paths record @, even with mention gating disabled."""
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={
+        "reaction_on_mention": True, "reaction_emoji": 66, "require_mention": False,
+    })
+    adapter = ctx.platform["adapter_factory"](config)
+    captured = _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, dict(params), timeout, asyncio.get_running_loop()))
+        return {}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        event = _reaction_mention_event()
+        if not structured:
+            event["message"] = None
+        await adapter._process_message(event)
+        assert len(captured) == 1
+        assert calls == [], "receipt must wait for the first stream start"
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"])
+        assert calls == [(
+            "set_msg_emoji_like", {"message_id": 42, "emoji_id": "66"},
+            3.0, asyncio.get_running_loop(),
+        )]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("session", [
+    {"platform": "telegram"},
+    {"chat_type": "dm"},
+    {"chat_type": "private"},
+    {"message_id": "43"},
+    {"chat_id": "group:777"},
+    {"message_id": "invalid"},
+])
+def test_reaction_on_stream_start_ignores_other_sessions(monkeypatch, session) -> None:
+    """A recorded message still needs the correct platform, group and anchor."""
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={"reaction_on_mention": True})
+    adapter = ctx.platform["adapter_factory"](config)
+    _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, params))
+        return {}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        await adapter._process_message(_reaction_mention_event())
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], **session)
+
+    asyncio.run(run())
+    assert calls == []
+
+
+@pytest.mark.parametrize("message,raw", [
+    ([{"type": "text", "data": {"text": "普通消息"}}], "普通消息"),
+    ([{"type": "at", "data": {"qq": "99999"}}], "[CQ:at,qq=99999] 在吗"),
+    ([{"type": "reply", "data": {"id": "555"}}], "[CQ:reply,id=555] 在吗"),
+    ([{"type": "text", "data": {"text": "段数组优先"}}], "[CQ:at,qq=123456789] 在吗"),
+])
+def test_reaction_records_only_explicit_bot_mentions(monkeypatch, message, raw) -> None:
+    """Plain messages, other @s and reply-only triggers never get a receipt."""
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={
+        "reaction_on_mention": True, "require_mention": False,
+    })
+    adapter = ctx.platform["adapter_factory"](config)
+    captured = _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append(action)
+        return {"sender": {"user_id": 123456789}, "message": "原文"}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        await adapter._process_message(_group_reply_event(message, raw=raw))
+        assert len(captured) == 1
+        assert adapter._pending_mentions == {}
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"])
+
+    asyncio.run(run())
+    assert "set_msg_emoji_like" not in calls
+
+
+def test_adapter_for_chat_picks_the_instance_that_saw_the_mention() -> None:
+    """多实例时不能只拿「最近一个」adapter，否则贴不上（拿到的是没排队的实例）。"""
+    import weakref
+
+    from onebot_platform import adapter as adapter_mod
+
+    idle = _make_adapter(reaction_on_mention=True)
+    owner = _make_adapter(reaction_on_mention=True)
+
+    async def seed():
+        owner._remember_mention("group:888888", "77")
+
+    asyncio.run(seed())
+    adapter_mod._LIVE_ADAPTERS[:] = [weakref.ref(idle), weakref.ref(owner)]
+    try:
+        assert adapter_mod._adapter_for_chat("group:888888") is owner
+        assert adapter_mod._adapter_for_chat("group:1") is None
+    finally:
+        adapter_mod._LIVE_ADAPTERS[:] = []
+
+
+def test_reaction_falls_back_to_pending_queue_when_core_message_id_empty(monkeypatch) -> None:
+    """核心对 OneBot 入站不绑定 HERMES_SESSION_MESSAGE_ID，必须回落到队列。"""
+    ctx, config = _register_reaction_plugin(
+        monkeypatch, extra={"reaction_on_mention": True, "require_mention": False},
+    )
+    adapter = ctx.platform["adapter_factory"](config)
+    _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, params["message_id"]))
+        return {}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        await adapter._process_message(_reaction_mention_event(4242))
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], message_id="")
+        # 第二次同样为空：队列已空，不能重复贴
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], message_id="")
+
+    asyncio.run(run())
+    assert calls == [("set_msg_emoji_like", 4242)]
+
+
+def test_reaction_private_message_is_not_recorded(monkeypatch) -> None:
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={
+        "reaction_on_mention": True, "admin_users": [10002],
+    })
+    adapter = ctx.platform["adapter_factory"](config)
+    captured = _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append(action)
+        return {}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        event = _reaction_mention_event()
+        event["message_type"] = "private"
+        await adapter._process_message(event)
+        assert len(captured) == 1
+        assert adapter._pending_mentions == {}
+        await _fire_reaction_stream_start(
+            ctx.hooks["on_stream_start"], chat_id="private:10002", chat_type="dm",
+        )
+
+    asyncio.run(run())
+    assert calls == []
+
+
+def test_reaction_stream_start_deduplicates_in_flight_action(monkeypatch) -> None:
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={"reaction_on_mention": True})
+    adapter = ctx.platform["adapter_factory"](config)
+    _capture_handle_message(adapter)
+    calls = []
+
+    async def run():
+        started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def fake_call(action, params, timeout=30.0):
+            calls.append((action, dict(params)))
+            started.set()
+            await release.wait()
+            finished.set()
+            return {}
+
+        monkeypatch.setattr(adapter, "_call_action", fake_call)
+        await adapter._process_message(_reaction_mention_event())
+        try:
+            await _fire_reaction_stream_start(ctx.hooks["on_stream_start"])
+            assert started.is_set()
+            await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], iteration=2)
+            assert len(calls) == 1
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=1.0)
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], iteration=3)
+
+    asyncio.run(run())
+    assert calls == [("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289"})]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("unsupported action"), asyncio.TimeoutError()])
+def test_reaction_action_failure_is_silent_and_next_message_works(monkeypatch, caplog, error) -> None:
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={"reaction_on_mention": True})
+    adapter = ctx.platform["adapter_factory"](config)
+    captured = _capture_handle_message(adapter)
+    calls, sent = [], []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, dict(params), timeout))
+        if params["message_id"] == 42:
+            raise error
+        return {}
+
+    async def fake_send(*args, **kwargs):
+        sent.append((args, kwargs))
+        return SendResult(success=True)
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+    monkeypatch.setattr(adapter, "send", fake_send)
+
+    async def run():
+        await adapter._process_message(_reaction_mention_event(42))
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"])
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], iteration=2)
+        await adapter._process_message(_reaction_mention_event(43))
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], message_id="43")
+
+    with caplog.at_level(logging.DEBUG, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert [ev.message_id for ev in captured] == ["42", "43"]
+    assert calls == [
+        ("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289"}, 3.0),
+        ("set_msg_emoji_like", {"message_id": 43, "emoji_id": "289"}, 3.0),
+    ]
+    assert sent == [], "reaction errors must not be sent to the user"
+    failures = [r for r in caplog.records if "mention reaction failed" in r.getMessage()]
+    assert len(failures) == 1 and failures[0].levelno == logging.DEBUG
+
+
+def test_reaction_message_caches_evict_oldest_entries(monkeypatch) -> None:
+    # 关掉「回复后撤表情」：本用例只验证 pending/已贴缓存淘汰，留着它会为每条
+    # 新 @ 额外生成一次撤下一条的 action，把断言搅浑。
+    ctx, config = _register_reaction_plugin(monkeypatch, extra={
+        "reaction_on_mention": True, "reaction_clear_after_reply": False,
+    })
+    adapter = ctx.platform["adapter_factory"](config)
+    monkeypatch.setattr(adapter, "_REACTION_MAX_PENDING_PER_CHAT", 2)
+    _capture_handle_message(adapter)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append(params["message_id"])
+        return {}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call)
+
+    async def run():
+        for mid in (1, 2, 3):
+            await adapter._process_message(_reaction_mention_event(mid))
+            await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], message_id=str(mid))
+        await _fire_reaction_stream_start(ctx.hooks["on_stream_start"], message_id="1")
+
+    asyncio.run(run())
+    # 每次贴完就从队列里取走；三次都贴到，且重复 hint 不会再贴
+    assert not adapter._pending_mentions.get("group:888888")
+    assert list(adapter._reacted_messages) == [1, 2, 3]
+    assert calls == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# 回复完成后撤掉回执表情（reaction_clear_after_reply）
+# ---------------------------------------------------------------------------
+
+
+def test_reaction_cleared_after_final_reply() -> None:
+    """final send 之后用 set:false 撤掉回执；interim 不撤。"""
+    adapter = _make_adapter(reaction_on_mention=True, reaction_emoji=289)
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        assert adapter._active_reactions["group:888"][0] == 42
+        interim = await adapter.send("group:888", "先说一下进展", metadata={"_interim_send": True})
+        assert interim.success
+        assert [s["action"] for s in ws.sent] == ["set_msg_emoji_like", "send_msg"]
+        final = await adapter.send("group:888", "最终回复", metadata={"notify": True})
+        assert final.success
+        # 撤表情是 fire-and-forget 任务，等它跑完再对账
+        if adapter._reaction_clear_tasks:
+            await asyncio.gather(*tuple(adapter._reaction_clear_tasks))
+
+    asyncio.run(run())
+    assert adapter._reaction_clear_tasks == set()
+    assert [s["action"] for s in ws.sent] == [
+        "set_msg_emoji_like", "send_msg", "send_msg", "set_msg_emoji_like",
+    ]
+    assert ws.sent[-1]["params"] == {"message_id": 42, "emoji_id": "289", "set": False}
+    assert adapter._active_reactions == {}
+
+
+def test_reaction_kept_when_clear_disabled() -> None:
+    adapter = _make_adapter(
+        reaction_on_mention=True, reaction_emoji=289, reaction_clear_after_reply=False,
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        await adapter.send("group:888", "最终回复", metadata={"notify": True})
+        if adapter._reaction_clear_tasks:
+            await asyncio.gather(*tuple(adapter._reaction_clear_tasks))
+
+    asyncio.run(run())
+    assert [s["action"] for s in ws.sent] == ["set_msg_emoji_like", "send_msg"]
+    assert len(ws.sent) == 2  # 明确：只贴不撤
+    assert adapter._active_reactions == {}
+    assert adapter._reaction_clear_tasks == set()
+
+
+def test_reaction_clear_falls_back_to_unset_action() -> None:
+    """set:false 不被支持时退回 LLBot 的 unset_msg_emoji_like。"""
+    adapter = _make_adapter(reaction_on_mention=True, reaction_emoji=289)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        if action == "set_msg_emoji_like" and params.get("set") is False:
+            raise RuntimeError("OneBot action set_msg_emoji_like failed: unsupported")
+        return {}
+
+    adapter._call_action = fake_call
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        await adapter._clear_mention_reaction("group:888")
+
+    asyncio.run(run())
+    assert calls == [
+        ("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289"}),
+        ("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289", "set": False}),
+        ("unset_msg_emoji_like", {"message_id": 42, "emoji_id": "289"}),
+    ]
+
+
+def test_new_mention_clears_stale_reaction_from_failed_turn() -> None:
+    """上一轮没走到 final（报错/超时）：下一次 @ 先把残留表情撤掉。"""
+    adapter = _make_adapter(reaction_on_mention=True, reaction_emoji=289)
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        return {}
+
+    adapter._call_action = fake_call
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        await adapter._react_to_mention("group:888", 43)
+
+    asyncio.run(run())
+    assert calls == [
+        ("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289"}),
+        ("set_msg_emoji_like", {"message_id": 42, "emoji_id": "289", "set": False}),
+        ("set_msg_emoji_like", {"message_id": 43, "emoji_id": "289"}),
+    ]
+    assert adapter._active_reactions["group:888"][0] == 43
+
+
+def test_reaction_clear_double_failure_is_silent_and_forgets_entry() -> None:
+    """撤表情两个动作都失败：不抛异常、记录被清空（静默降级的核心承诺）。"""
+    adapter = _make_adapter(reaction_on_mention=True, reaction_emoji=289)
+
+    async def boom(action, params, timeout=30.0):
+        raise RuntimeError("bridge dead")
+
+    adapter._call_action = boom
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        # 先让贴表情也失败的话 _active_reactions 不会写入；这里贴成功再手动填充，
+        # 专门验证 clear 路径
+        adapter._active_reactions["group:888"] = (42, 0.0)
+        await adapter._clear_mention_reaction("group:888")
+        assert adapter._active_reactions == {}
+
+    asyncio.run(run())
+
+
+def test_final_send_returns_before_slow_clear_finishes() -> None:
+    """fire-and-forget：撤表情挂起时 send() 仍然立即返回 success。"""
+    adapter = _make_adapter(reaction_on_mention=True, reaction_emoji=289)
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    release = asyncio.Event()
+    clear_started = asyncio.Event()
+    calls = []
+
+    async def fake_call(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        if action == "set_msg_emoji_like" and params.get("set") is False:
+            clear_started.set()
+            await release.wait()
+        return {}
+
+    adapter._call_action = fake_call
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        result = await asyncio.wait_for(
+            adapter.send("group:888", "最终回复", metadata={"notify": True}), timeout=1.0,
+        )
+        assert result.success
+        # send() 返回时撤表情还卡在桥上：贴 + 发消息都做过，唯独没有撤的调用
+        assert [c[0] for c in calls] == ["set_msg_emoji_like", "send_msg"]
+        assert calls[0][1] == {"message_id": 42, "emoji_id": "289"}
+        # 撤表情任务还没真正发出请求（记录由任务内部 pop）
+        await asyncio.wait_for(clear_started.wait(), timeout=1.0)
+        assert adapter._active_reactions == {}
+
+    asyncio.run(run())
+    # 放行并等后台任务收尾
+    async def finish():
+        release.set()
+        if adapter._reaction_clear_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(adapter._reaction_clear_tasks)), timeout=1.0,
+            )
+
+    asyncio.run(finish())
+    assert calls[-1] == (
+        "set_msg_emoji_like", {"message_id": 42, "emoji_id": "289", "set": False},
+    )
+
 
 
 def test_loop_merge_buffers_interim_then_forwards_and_retracts(monkeypatch) -> None:
@@ -2606,7 +3141,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.11.0" in t for t in texts)
+    assert any("onebot-plugin v1.13.0" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:
@@ -5538,3 +6073,87 @@ def test_dashboard_frontend_uses_sanctioned_auth_surface() -> None:
     )
     assert manifest["name"] == "onebot-platform"
     assert manifest["entry"] == "dist/index.js" and manifest["api"] == "plugin_api.py"
+
+
+# ---------------------------------------------------------------------------
+# Mention-reaction follow-ups (PR #3 review): admission-gated recording + lock
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_mention_recorded_only_when_gateway_accepts(monkeypatch, accepted) -> None:
+    """v1.12.1：记录时机后移——仅 gateway admission 通过的 @ 才入队。
+
+    被拒收（_gateway_accepted=False）的 @ 不再滞留队列，不会被同 chat
+    下一条无 hint 的 turn 按队头回落贴到从未被回复的旧消息上。
+    """
+    ctx, config = _register_reaction_plugin(
+        monkeypatch, extra={"reaction_on_mention": True, "require_mention": False},
+    )
+    adapter = ctx.platform["adapter_factory"](config)
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        ev._gateway_accepted = accepted
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(_reaction_mention_event(4242))
+
+    asyncio.run(run())
+    assert len(captured) == 1
+    queue = list(adapter._pending_mentions.get("group:888888", ()))
+    if accepted:
+        assert [mid for mid, _ in queue] == [4242]
+    else:
+        assert queue == []
+
+
+def test_pending_mentions_lock_keeps_cross_thread_access_serial() -> None:
+    """v1.12.1：事件循环线程写、worker 线程读并发下，每条 @ 恰好被消费一次。
+
+    无锁时 worker 线程的 check-then-act 可与事件循环线程的入队交错；
+    有锁时整体不变量（消费集合 == 记录集合，恰好一次）始终成立。
+    """
+    adapter = _make_adapter(reaction_on_mention=True)
+    popped: list = []
+    start = threading.Event()
+    stop = threading.Event()
+    total = 500
+
+    def reader():
+        start.wait()
+        while not stop.is_set():
+            mid = adapter._current_mention_id("group:1", "")
+            if mid is not None:
+                popped.append(mid)
+
+    readers = [threading.Thread(target=reader) for _ in range(3)]
+    for t in readers:
+        t.start()
+    start.set()
+
+    async def writer():
+        loop = asyncio.get_running_loop()
+        adapter._reaction_loop = loop
+        for i in range(total):
+            adapter._remember_mention("group:1", str(i))
+            # 单 chat 队列上限 8：写一条等消费一条，防止上限淘汰掩盖
+            # 「恰好一次」不变量（淘汰不是本用例的考察点）
+            while adapter._pending_mentions.get("group:1"):
+                await asyncio.sleep(0)
+
+    asyncio.run(writer())
+    stop.set()
+    for t in readers:
+        t.join()
+    # writer 已停，安全排空残留
+    while True:
+        mid = adapter._current_mention_id("group:1", "")
+        if mid is None:
+            break
+        popped.append(mid)
+
+    assert sorted(popped) == sorted(range(total))

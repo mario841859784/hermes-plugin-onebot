@@ -51,7 +51,8 @@ import urllib.parse
 import uuid
 import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ IMAGE_MAX_BYTES = 8 * 1024 * 1024  # skip absurdly large CQ image downloads
 MEDIA_MAX_BYTES = 20 * 1024 * 1024  # voice/video/file base64 cap (NapCat upload)
 MAX_MESSAGE_LENGTH = 4000  # QQ per-message cap (UTF-16-ish, keep safe)
 
-PLUGIN_VERSION = "1.11.0"
+PLUGIN_VERSION = "1.13.0"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -403,6 +404,12 @@ class OneBotAdapter(BasePlatformAdapter):
     _MODEL_PICKER_SNAPSHOT_TTL_SECONDS: float = 300.0
     _MODEL_PICKER_SNAPSHOT_MAX_CHATS: int = 256
 
+    # FIFO bounds for explicit @ messages and reaction attempts (no disk state).
+    _REACTION_MAX_MESSAGES: int = 256
+    _REACTION_MAX_PENDING_PER_CHAT: int = 8
+    _REACTION_MAX_CHATS: int = 128
+    _REACTION_PENDING_TTL_SECONDS: float = 300.0
+
     @property
     def enforces_own_access_policy(self) -> bool:
         """本 adapter 在入站自行执行访问策略（dm/group allowlist + 角色分级）。
@@ -466,6 +473,14 @@ class OneBotAdapter(BasePlatformAdapter):
         except (TypeError, ValueError):
             self._outbound_image_max_bytes = IMAGE_MAX_BYTES
         self._require_mention = bool(extra.get("require_mention", True))
+        self._reaction_on_mention = bool(extra.get("reaction_on_mention", False))
+        self._reaction_clear_after_reply = bool(
+            extra.get("reaction_clear_after_reply", True)
+        )
+        try:
+            self._reaction_emoji = int(extra.get("reaction_emoji", 289))
+        except (TypeError, ValueError):
+            self._reaction_emoji = 289
         try:
             self._max_inbound_file_bytes = int(extra.get("max_inbound_file_bytes", MEDIA_MAX_BYTES))
         except (TypeError, ValueError):
@@ -496,6 +511,25 @@ class OneBotAdapter(BasePlatformAdapter):
         # Runtime state
         self._ws: Optional[Any] = None  # live OneBot connection (read/write)
         self._self_id: Optional[str] = None  # bot's own QQ, learned from events
+        # The adapter's event loop writes these caches; the sync stream observer
+        # runs on a worker thread and reads _pending_mentions back on it
+        # (_adapter_for_chat / _current_mention_id).
+        self._reaction_loop: Optional[asyncio.AbstractEventLoop] = None
+        # chat_id -> [(message_id, recorded_at)] in arrival order. Per-chat turns
+        # are serial, so the head is the message the running turn answered.
+        # 事件循环线程写（_remember_mention）、worker 线程读写
+        # （_current_mention_id / _adapter_for_chat）：实例级锁保证
+        # check-then-act 不跨线程交错（粒度仅覆盖本表操作）。
+        self._pending_mentions: Dict[str, Deque[Tuple[int, float]]] = {}
+        self._pending_mentions_lock = threading.Lock()
+        # attempted, even on failure —— 仅事件循环线程访问，不加锁。
+        self._reacted_messages: Dict[int, None] = {}
+        # chat_id -> (message_id, reacted_at)：本会话当前挂着、等回复完成后
+        # 撤掉的回执表情。仅事件循环线程访问（_react_to_mention / send）。
+        self._active_reactions: Dict[str, Tuple[int, float]] = {}
+        # 后台撤表情任务的强引用：create_task 的返回值不留引用会被 GC 回收，
+        # 任务可能在 action 发出前就被丢掉。done 时自动移出集合。
+        self._reaction_clear_tasks: set = set()
         self._member_chats: set = set()  # 普通用户受限会话（出站敏感审计用）
         self._nicknames: Dict[str, str] = {}  # chat_id -> last known user nickname
         self._load_nicknames()
@@ -1777,6 +1811,21 @@ class OneBotAdapter(BasePlatformAdapter):
                 media_types=media_types,
             )
             await self.handle_message(event)
+            # v1.12.1（PR #3 review）：记录时机后移——base.handle_message 同步
+            # 返回前已在 event 上标注 admission 结果（入口置 _gateway_accepted
+            # =False，接受或成功排队处置 True），故仅在消息确定进入 gateway
+            # turn 后才入队：被拒收的 @ 不再滞留队列，不会被同 chat 下一条
+            # 无 hint 的 turn 按队头贴到从未被回复的旧消息上。残留边界：该
+            # 标志是 handle_message 返回瞬间的判定快照，且依赖当前核心行为
+            # （base.handle_message 在 event 上维护 _gateway_accepted）；
+            # 排队事件此后再被丢弃的极端路径仍会留下一条记录，由 TTL 兜底。
+            if (
+                self._reaction_on_mention
+                and chat_type == "group"
+                and self._is_directly_mentioned(raw, message)
+                and getattr(event, "_gateway_accepted", False)
+            ):
+                self._remember_mention(chat_id, event.message_id)
             # 顺带清理过期临时媒体文件（防 plugin-data media 目录无限堆积）
             self._cleanup_tmp_files()
         except Exception as e:
@@ -1810,6 +1859,122 @@ class OneBotAdapter(BasePlatformAdapter):
         if policy == "allowlist":
             return group_id in self._group_allow_from
         return True
+
+    def _is_directly_mentioned(self, raw: str, message: Optional[list] = None) -> bool:
+        """Explicit @ of this bot; reply-only triggers do not get a reaction."""
+        self_id = self._self_id or self._bot_qq or ""
+        if not self_id:
+            return False
+        if isinstance(message, list):
+            return any(
+                isinstance(seg, dict)
+                and seg.get("type") == "at"
+                and str((seg.get("data") or {}).get("qq", "")) == self_id
+                for seg in message
+            )
+        return f"[CQ:at,qq={self_id}]" in raw
+
+    def _remember_mention(self, chat_id: str, message_id: str) -> None:
+        """Record an accepted group @ after gateway admission, before streaming."""
+        try:
+            mid = int(message_id)
+        except (TypeError, ValueError):
+            logger.debug("[onebot] mention reaction skipped: invalid message_id")
+            return
+        self._reaction_loop = asyncio.get_running_loop()
+        with self._pending_mentions_lock:
+            queue = self._pending_mentions.setdefault(chat_id, deque())
+            queue.append((mid, time.time()))
+            while len(queue) > self._REACTION_MAX_PENDING_PER_CHAT:
+                queue.popleft()
+            if len(self._pending_mentions) > self._REACTION_MAX_CHATS:
+                self._pending_mentions.pop(next(iter(self._pending_mentions)))
+
+    def _current_mention_id(self, chat_id: str, hint: str) -> Optional[int]:
+        """Which @ the running turn belongs to.
+
+        Core binds HERMES_SESSION_MESSAGE_ID only when the source carries one;
+        the OneBot path leaves it empty, so fall back to the oldest pending @
+        for this chat (turns in one chat run serially).
+        """
+        with self._pending_mentions_lock:
+            queue = self._pending_mentions.get(chat_id)
+            if queue:
+                cutoff = time.time() - self._REACTION_PENDING_TTL_SECONDS
+                while queue and queue[0][1] < cutoff:
+                    queue.popleft()
+                if not queue:
+                    self._pending_mentions.pop(chat_id, None)
+            if hint:
+                try:
+                    hinted = int(hint)
+                except (TypeError, ValueError):
+                    return None
+                if not any(mid == hinted for mid, _ in queue or ()):
+                    # A concrete id that is not an @ we recorded: this turn was
+                    # not triggered by a mention we know about, so do not fall
+                    # back to whatever happens to be queued.
+                    return None
+                while queue and queue[0][0] != hinted:
+                    queue.popleft()
+                queue.popleft()
+                return hinted
+            if queue:
+                return queue.popleft()[0]
+            return None
+
+    async def _react_to_mention(self, chat_id: str, message_id: int) -> None:
+        """Best-effort receipt, once per message, on the OneBot event loop."""
+        try:
+            if not self._reaction_on_mention or message_id in self._reacted_messages:
+                return
+            # 同一会话上一轮若因报错/超时没走到 final send，表情会一直挂着；
+            # 新一轮开始前先把它撤掉，避免越积越多。
+            await self._clear_mention_reaction(chat_id)
+            # Mark before awaiting: repeated streams (including tool rounds)
+            # cannot send another reaction while this action is in flight.
+            self._reacted_messages[message_id] = None
+            if len(self._reacted_messages) > self._REACTION_MAX_MESSAGES:
+                self._reacted_messages.pop(next(iter(self._reacted_messages)))
+            await self._call_action(
+                "set_msg_emoji_like",
+                {"message_id": message_id, "emoji_id": str(self._reaction_emoji)},
+                timeout=3.0,
+            )
+            # 记下这条会话当前挂着的回执，回复完成时（send 的 final 分支）
+            # 按 chat 撤回。仅事件循环线程访问，不加锁。
+            if self._reaction_clear_after_reply:
+                self._active_reactions[chat_id] = (int(message_id), time.monotonic())
+                if len(self._active_reactions) > self._REACTION_MAX_CHATS:
+                    self._active_reactions.pop(next(iter(self._active_reactions)))
+        except Exception as e:
+            logger.debug("[onebot] mention reaction failed: %s", e)
+
+    async def _clear_mention_reaction(self, chat_id: str) -> None:
+        """撤掉本会话当前挂着的回执表情（best-effort，失败只记 debug）。
+
+        两种桥的动作名不同：OneBot 扩展惯例是 ``set_msg_emoji_like`` 带
+        ``set: false``（NapCat / SnowLuma），LLBot 另有独立的
+        ``unset_msg_emoji_like``。先试前者，任何失败再试后者。
+        """
+        entry = self._active_reactions.pop(chat_id, None)
+        if not entry:
+            return
+        message_id, _ = entry
+        params = {"message_id": message_id, "emoji_id": str(self._reaction_emoji)}
+        try:
+            await self._call_action(
+                "set_msg_emoji_like", {**params, "set": False}, timeout=3.0
+            )
+            return
+        except Exception as e:
+            logger.debug("[onebot] reaction unset via set=false failed: %s", e)
+        try:
+            await self._call_action(
+                "unset_msg_emoji_like", params, timeout=3.0
+            )
+        except Exception as e:
+            logger.debug("[onebot] mention reaction clear failed: %s", e)
 
     def _is_mentioned(
         self,
@@ -2833,6 +2998,15 @@ class OneBotAdapter(BasePlatformAdapter):
             # 最终内容已发完，撤回原 interim（合并转发已在内容前发出）
             if is_final:
                 await self._recall_loop_buffer(chat_id)
+                # 回复已送达：撤掉这次 @ 的收据表情（reaction_clear_after_reply）。
+                # 非入站触发的主动发送（cron / qq_* 工具）没有记录，这里直接空转。
+                # 用 task 而不是 await：撤表情对用户零收益，桥半死时两次 3s 超时
+                # 会把已送达的 send() 拖到 6s，还会把取消窗口放大到秒级（上层可能
+                # 据此重发，变成重复回复）。任务只吞异常，失败只记 debug。
+                if self._active_reactions:
+                    task = asyncio.create_task(self._clear_mention_reaction(chat_id))
+                    self._reaction_clear_tasks.add(task)
+                    task.add_done_callback(self._reaction_clear_tasks.discard)
             return SendResult(success=True, message_id=last_message_id)
         except asyncio.CancelledError:
             raise
@@ -3670,16 +3844,50 @@ def _hub_settings() -> Dict[str, Any]:
         return {}
 
 
+def _reaction_on_mention_enabled() -> bool:
+    """Read the opt-in before adapter construction, without discovery locks."""
+    hub = _hub_settings()
+    if "reaction_on_mention" in hub:
+        return bool(hub["reaction_on_mention"])
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        extra = ((cfg.get("platforms") or {}).get("onebot") or {}).get("extra") or {}
+        return bool(extra.get("reaction_on_mention", False))
+    except Exception as e:
+        logger.debug("[onebot] mention reaction setting unavailable: %s", e)
+        return False
+
+
 def _build_adapter(config):
     adapter = OneBotAdapter(config)
     # 模块级活实例引用（弱引用防生命周期延长）：dashboard 插件 API
-    # （dashboard/plugin_api.py，同进程）经 _live_adapter() 读连接态与
-    # 写闸用量，不发网络请求。
+    # 经 _live_adapter() 读状态；on_stream_start 也经此取得 action 实例。
     _LIVE_ADAPTERS.append(weakref.ref(adapter))
     return adapter
 
 
 _LIVE_ADAPTERS: "List[weakref.ref]" = []
+
+
+def _adapter_for_chat(chat_id: str) -> Optional[OneBotAdapter]:
+    """Live adapter that has a pending @ recorded for this chat.
+
+    Multi-profile: pick the instance that actually saw the message instead of
+    "the most recent one", which would silently drop the reaction.
+    """
+    for ref in reversed(_LIVE_ADAPTERS):
+        adapter = ref()
+        if adapter is None:
+            continue
+        if not adapter._reaction_on_mention:
+            continue
+        with adapter._pending_mentions_lock:
+            if adapter._pending_mentions.get(chat_id):
+                return adapter
+    _LIVE_ADAPTERS[:] = [r for r in _LIVE_ADAPTERS if r() is not None]
+    return None
 
 
 def _live_adapter() -> Optional[OneBotAdapter]:
@@ -3696,6 +3904,46 @@ def _is_connected(config) -> bool:
     # Best-effort: connected when config is present; real state lives on the
     # live adapter (checked by the gateway runner).
     return validate_config(config)
+
+
+def _on_stream_start(**_kwargs) -> None:
+    """Use the stream event's ContextVar snapshot, never a pending queue."""
+    try:
+        from gateway.session_context import get_session_env
+
+        if (
+            get_session_env("HERMES_SESSION_PLATFORM") != "onebot"
+            or get_session_env("HERMES_SESSION_CHAT_TYPE") != "group"
+        ):
+            return
+        chat_id = get_session_env("HERMES_SESSION_CHAT_ID")
+        hint = get_session_env("HERMES_SESSION_MESSAGE_ID")
+        # Pick the adapter that actually recorded this chat's @: with several
+        # live instances (multi-profile) a lone "most recent" adapter would
+        # drop the reaction.
+        adapter = _adapter_for_chat(chat_id)
+        if adapter is None:
+            logger.debug("[onebot] mention reaction skipped: no pending @ for %s", chat_id)
+            return
+        # Core leaves HERMES_SESSION_MESSAGE_ID empty for OneBot inbound
+        # messages, so the adapter's per-chat pending queue supplies the id.
+        # （基于当前核心行为的假设：OneBot 入站不写 HERMES_SESSION_MESSAGE_ID；
+        # 若核心未来改变，此处的队列回落将不再生效。）
+        message_id = adapter._current_mention_id(chat_id, hint)
+        if message_id is None:
+            logger.debug("[onebot] mention reaction skipped: pending @ expired for %s", chat_id)
+            return
+        loop = adapter._reaction_loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return
+        reaction = adapter._react_to_mention(chat_id, message_id)
+        try:
+            asyncio.run_coroutine_threadsafe(reaction, loop)
+        except Exception:
+            reaction.close()
+            raise
+    except Exception as e:
+        logger.debug("[onebot] mention reaction hook skipped: %s", e)
 
 
 def register(ctx) -> None:
@@ -3729,6 +3977,10 @@ def register(ctx) -> None:
             "politely refuse and explain no permission."
         ),
     )
+    # A stream observer forces streaming in the core even without a gateway
+    # consumer. Register nothing when disabled, preserving the default path.
+    if _reaction_on_mention_enabled():
+        ctx.register_hook("on_stream_start", _on_stream_start)
     # 模型工具（qq_send_* / qq_napcat_api / qq_group_history）：gateway 进程
     # 内也主动注册（CLI/TUI 由 provides_tools 预加载机制负责）。失败不影响
     # 平台本身启动。
