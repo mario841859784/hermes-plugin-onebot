@@ -1532,6 +1532,86 @@ def test_admin_group_message_no_prefix(monkeypatch) -> None:
     assert not captured[0].text.startswith("[受限用户")
 
 
+def test_admin_group_at_bot_slash_becomes_bare_command(monkeypatch) -> None:
+    """管理员群里 "@bot /new" 必须剥成裸 "/new"，走网关原生命令分发。
+
+    否则核心按 "^/" 判命令，开头多一个 @ 会让整条落到 agent，且斜杠
+    正文不包 <user_message> 边界，发送者 qq 丢失（主人被当成陌生人）。
+    """
+    adapter = _make_adapter(admin_users=[123456789])
+    adapter._ws = _FakeWS(adapter)
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "group",
+                "group_id": 123456789,
+                "user_id": 123456789,
+                "message": [
+                    {"type": "at", "data": {"qq": "123456789"}},
+                    {"type": "text", "data": {"text": " /new"}},
+                ],
+                "self_id": 123456789,
+            }
+        )
+
+    asyncio.run(run())
+    assert captured, "admin @bot /new must still be dispatched"
+    assert captured[0].text == "/new"
+
+
+def test_admin_group_at_other_slash_kept_as_text(monkeypatch) -> None:
+    """@别人 的 "/cmd" 不是发给 bot 的命令，保持原样并带身份边界。"""
+    adapter = _make_adapter(admin_users=[123456789], require_mention=False)
+    adapter._ws = _FakeWS(adapter)
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "group",
+                "group_id": 123456789,
+                "user_id": 123456789,
+                "message": [
+                    {"type": "at", "data": {"qq": "2090923624"}},
+                    {"type": "text", "data": {"text": " /help"}},
+                ],
+                "self_id": 123456789,
+            }
+        )
+
+    asyncio.run(run())
+    assert captured, "message addressed to someone else is ordinary chat"
+    assert captured[0].text.startswith('<user_message qq="123456789"')
+
+
+def test_strip_self_at_prefix_unit() -> None:
+    """只剥自身 id；剥空时回落原文；未配置自身 id 时不动。"""
+    adapter = _make_adapter()
+    adapter._self_id = "123456789"
+    adapter._bot_qq = "987654321"
+    assert adapter._strip_self_at_prefix("@123456789 /new") == "/new"
+    assert adapter._strip_self_at_prefix("@987654321/new") == "/new"
+    assert adapter._strip_self_at_prefix("@123456789 @987654321 /new") == "/new"
+    assert adapter._strip_self_at_prefix("@111 /new") == "@111 /new"
+    assert adapter._strip_self_at_prefix("@123456789") == "@123456789"
+    assert adapter._strip_self_at_prefix("  @123456789  你好") == "你好"
+    adapter._self_id = None
+    adapter._bot_qq = ""
+    assert adapter._strip_self_at_prefix("@123456789 /new") == "@123456789 /new"
+
+
 # ---------------------------------------------------------------------------
 # _standalone_send (out-of-process cron delivery via OneBot HTTP API)
 # ---------------------------------------------------------------------------
@@ -2969,7 +3049,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.12.1" in t for t in texts)
+    assert any("onebot-plugin v1.14.0" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:

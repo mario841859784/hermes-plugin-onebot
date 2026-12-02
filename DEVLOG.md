@@ -965,3 +965,33 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 读写并发下每条 @ 恰好被消费一次（锁不变量）；既有用例的 handle_message 桩
 补 `_gateway_accepted = True` 模拟核心 admission 标注。验证记录见汇报。
 版本 1.12.0 → 1.12.1（plugin.yaml / dashboard manifest / PLUGIN_VERSION）。
+
+## 30. 群聊 @ 后的斜杠命令直接分发（2026-12-02，v1.14.0）
+
+群里 `@<bot> /new` 原来既不是命令也不是带身份的消息：网关只在正文**行首**
+是 `/` 时判命令，开头的 `@<bot>` 让它整条落到 agent；而 M3-D5 的
+`<user_message>` 边界对斜杠正文不包装，发送者 qq 随之丢失——结果是主人
+@ 机器人执行 `/new` 时被当成陌生人，且命令被交给模型当聊天处理。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| adapter.py 入站 | 管理员消息在解析正文后剥掉开头指向 bot 自身的 `@` 提及（`self_id` / `bot_qq`），命令回到行首，由网关核心原生分发（`/new` 直接换新会话，不经过模型）；不剥别人的 @，剥空则保留原文 |
+| adapter.py 边界 | `<user_message>` 包装口径与网关对齐：只对「行首就是 `/`」的正文跳过包装，`@别人 /cmd` 这类到达核心时是普通聊天，照样包边界并带上 qq |
+| README 双语 | 管理员斜杠命令章节补一段群 @ 场景说明 |
+| 版本 | plugin.yaml / PLUGIN_VERSION / dashboard manifest → 1.14.0（1.13.0 已被开放的 PR #4 占用） |
+
+### 测试
+
+新增 3 个用例：群 `@bot /new` 剥成裸 `/new`、`@别人 /cmd` 保持原样且带
+`<user_message qq=…>` 边界、`_strip_self_at_prefix` 单元（多 @、剥空回落原文、
+未配置自身 id 不动）。
+
+- 定向：`-k "admin_group or strip_self or member_slash or boundary or wrap"` → **8 passed**。
+- 完整：分支 **240 passed, 1 skipped, 5 failed**；同一 `.venv`、同一
+  `HERMES_AGENT_HOME`，在 `main`（8311062，v1.12.1）基线 worktree 跑出
+  **237 passed, 1 skipped, 5 failed**。净增 3 passed，失败集合完全相同
+  （2 条旧 e2e + 3 条 `test_dashboard_config_*` 因核心
+  `hermes_cli.plugins_settings._field_type` 缺失，非本次引入）。
+  `/ver` 断言随版本更新至 v1.14.0。

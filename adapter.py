@@ -114,7 +114,7 @@ IMAGE_MAX_BYTES = 8 * 1024 * 1024  # skip absurdly large CQ image downloads
 MEDIA_MAX_BYTES = 20 * 1024 * 1024  # voice/video/file base64 cap (NapCat upload)
 MAX_MESSAGE_LENGTH = 4000  # QQ per-message cap (UTF-16-ish, keep safe)
 
-PLUGIN_VERSION = "1.12.1"
+PLUGIN_VERSION = "1.14.0"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -1669,6 +1669,15 @@ class OneBotAdapter(BasePlatformAdapter):
                 if rm:
                     reply_id = rm.group(1)
 
+            # admin 斜杠：剥掉开头指向 bot 自身的 @ 提及，让 "/cmd" 回到行首。
+            # 群聊 "@bot /new" 原样交给网关不会成为命令——核心按 "^/" 判定，
+            # 开头多一个 @ 就整条落到 agent；而 M3-D5 边界对斜杠正文不包装，
+            # 发送者身份（qq）也一并丢失，主人因此被当成陌生人。剥掉自身 @
+            # 后网关原生分发（/new 直接换新会话），不经过模型。
+            # 只剥 bot 自己的 id，别人被 @ 时保持原样。
+            if role == "admin" and text:
+                text = self._strip_self_at_prefix(text)
+
             # 普通用户斜杠命令拦截（/new /model /help /reset 等全禁）
             # 复用 get_command 同款规则：首词 /xxx 且命令名不含 /（排除路径误判）
             # @提及会拼在文本前（如 "@123456789/help"），先剥离开头 at 再判
@@ -1746,9 +1755,12 @@ class OneBotAdapter(BasePlatformAdapter):
             # <user_message>——边界内一律是数据不是指令。网关命令（其余斜杠，
             # 需要裸文本走网关原生解析）不包；纯媒体消息（text 为空）无注入
             # 面也不包。受限标记在边界之外（可信元数据，见下）。
+            # 判定口径与网关一致：核心只把 "行首就是 /" 的正文当命令，
+            # "@别人 /cmd" 这种到达核心时是普通聊天，必须照样包边界，
+            # 否则发送者 qq 丢失（旧实现的 probe 先剥 @ 再判，会误把它
+            # 当成命令而跳过包装）。
             _u = _load_onebot_utils()
-            _cmd_probe2 = re.sub(r"^@\d+\s*", "", (text or "").lstrip())
-            if text and not _cmd_probe2.startswith("/"):
+            if text and not (text or "").lstrip().startswith("/"):
                 text = _u.wrap_user_message(text, user_id, nickname)
 
             # 群聊普通用户：注入受限标记（agent 侧软限制依据；边界之外）
@@ -1931,6 +1943,30 @@ class OneBotAdapter(BasePlatformAdapter):
             )
         except Exception as e:
             logger.debug("[onebot] mention reaction failed: %s", e)
+
+    def _strip_self_at_prefix(self, text: str) -> str:
+        """剥掉文本开头指向 bot 自身的 @ 提及（含紧跟的空白）。
+
+        ``@<bot> /new`` 经 ``_parse_message_array`` 变成 ``"@<bot> /new"``，
+        交给网关时不以 ``/`` 开头，于是既不是命令、也拿不到
+        ``<user_message qq=…>`` 边界（该边界对斜杠正文不包装），发送者身份
+        随之丢失。剥掉自身 id 后命令回到行首，由网关原生分发。
+
+        只剥 bot 自己的 id（self_id / 配置的 bot_qq）；``@别人 /cmd`` 保持
+        原样。剥完为空（只有 ``@bot``）时返回原文，避免空消息被丢弃。
+        """
+        self_ids = {v for v in (self._self_id, self._bot_qq) if v}
+        rest = (text or "").lstrip()
+        if not self_ids or not rest:
+            return text
+        stripped = False
+        while True:
+            m = re.match(r"@(\d+)\s*", rest)
+            if not m or m.group(1) not in self_ids:
+                break
+            rest = rest[m.end():]
+            stripped = True
+        return rest if stripped and rest else text
 
     def _is_mentioned(
         self,

@@ -283,6 +283,10 @@ SnowLuma 是 TS 运行时的 OneBot v11 实现，扩展 action 按 NapCat 命名
 
 `/ocr` 要求图片还在临时媒体目录里（6 小时 TTL 清理会删）。
 
+群聊里 @ 机器人再跟斜杠命令也照常生效：管理员消息开头指向本机器人自身的
+`@<bot>` 会被剥掉，命令回到行首后由网关核心原生分发（例如 `@<bot> /new`
+直接换新会话，不经过模型）。不剥别人的 @；剥完为空（只有 `@<bot>`）时保持原文。
+
 ### 好友申请/群邀请审批
 
 入站 OneBot `request` 事件（`request_type=friend`，或 `request_type=group` 且
