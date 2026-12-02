@@ -1708,7 +1708,7 @@ class OneBotAdapter(BasePlatformAdapter):
             # #6 回移：admin 本地命令（/ocr /mode /id /ver）直接处理回复，
             # 不构造事件给 agent；其余斜杠交网关原生分发
             if role == "admin" and text:
-                _probe = re.sub(r"^@\d+\s*", "", text.lstrip())
+                _probe = text.lstrip()
                 if _probe.startswith("/"):
                     cmd = _probe.split(maxsplit=1)[0][1:].lower()
                     if cmd and "/" not in cmd and cmd in (
@@ -1836,6 +1836,7 @@ class OneBotAdapter(BasePlatformAdapter):
                 and chat_type == "group"
                 and self._is_directly_mentioned(raw, message)
                 and getattr(event, "_gateway_accepted", False)
+                and not event.get_command()  # 网关原生命令不触发模型流，避免 @ 队列残留错位
             ):
                 self._remember_mention(chat_id, event.message_id)
             # 顺带清理过期临时媒体文件（防 plugin-data media 目录无限堆积）

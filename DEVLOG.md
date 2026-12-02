@@ -1022,7 +1022,7 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 | adapter.py 入站 | 管理员消息在解析正文后剥掉开头指向 bot 自身的 `@` 提及（`self_id` / `bot_qq`），命令回到行首，由网关核心原生分发（`/new` 直接换新会话，不经过模型）；不剥别人的 @，剥空则保留原文 |
 | adapter.py 边界 | `<user_message>` 包装口径与网关对齐：只对「行首就是 `/`」的正文跳过包装，`@别人 /cmd` 这类到达核心时是普通聊天，照样包边界并带上 qq |
 | README 双语 | 管理员斜杠命令章节补一段群 @ 场景说明 |
-| 版本 | plugin.yaml / PLUGIN_VERSION / dashboard manifest → 1.14.0（1.13.0 已被开放的 PR #4 占用） |
+| 版本 | plugin.yaml / PLUGIN_VERSION / dashboard manifest → 1.14.0；本分支叠在 PR #4（v1.13.0）之上，版本号续接而非跳号 |
 
 ### 测试
 
@@ -1030,10 +1030,11 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 `<user_message qq=…>` 边界、`_strip_self_at_prefix` 单元（多 @、剥空回落原文、
 未配置自身 id 不动）。
 
-- 定向：`-k "admin_group or strip_self or member_slash or boundary or wrap"` → **8 passed**。
-- 完整：分支 **240 passed, 1 skipped, 5 failed**；同一 `.venv`、同一
-  `HERMES_AGENT_HOME`，在 `main`（8311062，v1.12.1）基线 worktree 跑出
-  **237 passed, 1 skipped, 5 failed**。净增 3 passed，失败集合完全相同
+- 完整：叠在 PR #4（6b8dc65，v1.13.0）之上跑出 **248 passed, 1 skipped,
+  5 failed**；同一 `.venv`、同一 `HERMES_AGENT_HOME`，在 6b8dc65 基线 worktree
+  跑出 **243 passed, 1 skipped, 5 failed**。净增 5 passed，失败集合完全相同
   （2 条旧 e2e + 3 条 `test_dashboard_config_*` 因核心
   `hermes_cli.plugins_settings._field_type` 缺失，非本次引入）。
   `/ver` 断言随版本更新至 v1.14.0。
+
+**交叉审核修复**：① 管理员本地命令探测（`_probe`）不再用正则剥任意 `@\d+`，改为 `text.lstrip()`——上方 `_strip_self_at_prefix` 已剥掉自身 `@`，避免 `@bot @别人 /mode instant` 误剥别人的 `@` 而误触发本地命令；② `reaction_on_mention` 入队条件补 `and not event.get_command()`，网关原生命令不触发模型流，不再污染 `_pending_mentions` 导致后续 `@` 回执错位。补 2 条回归用例并顺手消除既有两条 admin 群 `@` 用例的 ID 撞号：定向 `-k "admin or strip_self or member_slash or boundary or wrap or reaction or mention"` → **52 passed**；全量 **248 passed, 1 skipped, 5 failed**（失败集合与上述 5 条存量完全一致）。
