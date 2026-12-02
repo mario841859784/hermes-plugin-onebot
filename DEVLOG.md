@@ -1043,8 +1043,8 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 ## 31. 合并收口说明：PR #4 + #5 并入 main（2026-12-02，v1.14.0）
 
 - **版本收口 1.14.0**：plugin.yaml / dashboard/manifest.json / PLUGIN_VERSION / 本节四处一致，`/ver` 断言用例同步。
-- **合并拓扑（为什么 PR #3 内容随本次合并恢复）**：main 曾在 v1.11.0（7a87377）上回退，GitHub 上 PR #3 状态虽为 MERGED，但其内容不在 main 里（合并提交 f50333c 只存在于 pull/4、pull/5 的分支史中）。合并 pull/4 因此连带把 PR #3 全量（表情回执 v1.12.1：6a97101、c8a7ab6、f50333c、8e5da05）与 2 个 docs 提交（a747929、8311062）一并恢复进 main——属预期恢复，不是事故；PR #4 本体是 6b8dc65（v1.13.0）。
-- **并入范围**：merge #4（24faf8f）= pull/4 全部 7 个提交（PR#3 恢复 + docs + 6b8dc65）；merge #5（e12a1c1）= pull/5 的 2 个提交（13296a3 群 @ 斜杠剥自身、429f11a 交叉审核修复）。冲突块：merge #4 零冲突（main 即 merge-base，全部单侧自动取 pull/4）；merge #5 六块（plugin.yaml / manifest / adapter.py ×2 / DEVLOG / tests），按「版本统一 1.14.0、adapter 两侧新增方法（_clear_mention_reaction 与 _strip_self_at_prefix）都保留、DEVLOG §29→§30 顺序、tests 双侧用例都保留」解决，README 双语自动合并。
+- **合并拓扑（勘误，push 复核后修正）**：初判「main 曾在 v1.11.0 上回退、PR #3 内容不在 main」系误读——实为**本地克隆的 main 停留在 7a87377（v1.11.0）未拉取**；origin/main 实际在 8311062（v1.12.1 + docs，PR #3 已正常合入，push 输出 `8311062..677762b` 证实）。因此 merge #4 实测零冲突（本地 main 恰为 merge-base、pull/4 严格领先），PR #3 内容本就在 GitHub main 上，不存在「恢复」；PR #4 本体是 6b8dc65（v1.13.0）。
+- **并入范围**：merge #4（24faf8f）= pull/4 全部 7 个提交（PR#3 全量 + docs + 6b8dc65，因本地 main 滞后而整段并入，与远端内容一致）；merge #5（e12a1c1）= pull/5 的 2 个提交（13296a3 群 @ 斜杠剥自身、429f11a 交叉审核修复）。冲突块：merge #4 零冲突（main 即 merge-base，全部单侧自动取 pull/4）；merge #5 六块（plugin.yaml / manifest / adapter.py ×2 / DEVLOG / tests），按「版本统一 1.14.0、adapter 两侧新增方法（_clear_mention_reaction 与 _strip_self_at_prefix）都保留、DEVLOG §29→§30 顺序、tests 双侧用例都保留」解决，README 双语自动合并。
 - **集成修复（依据 .expert-review/pr4-review.md，v1.14.0）**：
   - **I-1**：`send()` 的 t2i 卡片 final 出口补撤表情调度——提炼 `_schedule_reaction_clear(chat_id)` helper，t2i 成功出口与主文本 final 出口统一调用，语义一致；空内容出口是否也撤属评审 Q-1，维持不动。
   - **flaky**：`test_final_send_returns_before_slow_clear_finishes` 断言块按评审 §1.3 已验证方案改写，不再依赖「send 返回时刻 calls 的精确内容」（那是 py3.11 `wait_for` 子 Task 调度细节，非产品语义）；「撤回最终发生且记录清空」改到 `clear_started` 后对账。
