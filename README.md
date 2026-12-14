@@ -280,14 +280,14 @@ operations stay admin-only. The adapter enforces its own access policy
 | Role | Who | Group @ | DM | Capabilities |
 |---|---|---|---|---|
 | admin | `extra.admin_users` (falls back to `ONEBOT_ALLOWED_USERS`) | full | allowed | everything incl. slash commands |
-| member | any other user in an allowlisted group | restricted | rejected | quick Q&A, image analysis, group summaries only |
+| member | any other allowlisted user (member of an allowlisted group, or a non-admin `allow_from` id under `dm_policy: allowlist`) | restricted | restricted (only for `allow_from` ids) | quick Q&A, image analysis, group summaries only |
 | unauthorized | outside allowlisted groups / DM allowlist | blocked | rejected (pairing disabled) | — |
 
 Enforcement points:
 
-- member group messages get a `[受限用户:仅问答]` text prefix so the agent applies the soft restriction (quick Q&A only, no file/terminal/config/HA/cross-platform/cron actions; declared in the platform hint)
+- member group messages **and allowlisted member DMs** get a `[受限用户:仅问答]` text prefix so the agent applies the soft restriction (quick Q&A only, no file/terminal/config/HA/cross-platform/cron actions; declared in the platform hint)
 - member slash commands (`/new`, `/model`, `/help`, …) are dropped before a `MessageEvent` is constructed; path-like text (`/tmp/x`) is not affected
-- member DMs are rejected
+- non-admin DMs are admitted only through `dm_policy: allowlist` + `allow_from`; under `dm_policy: open` (admin-only by design) they are rejected before any event is built, unless `ONEBOT_ALLOW_ALL_USERS=true` (or `GATEWAY_ALLOW_ALL_USERS=true`) opts into allow-all — then they are admitted as restricted members
 - outbound replies to member chats are scanned against sensitive-intent keywords and logged with a WARNING (audit, not hard blocking)
 
 ### Admin local slash commands
