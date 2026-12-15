@@ -1666,6 +1666,211 @@ def test_member_dm_rejected(monkeypatch) -> None:
     assert not captured, "non-admin DM must be dropped"
 
 
+def test_allowlisted_member_dm_dispatched(monkeypatch, caplog) -> None:
+    """dm_policy=allowlist 时白名单里的非管理员可私聊，按 member 受限处理。
+
+    回归：曾有一层 role!=admin 的私聊硬拦，把 allow_from 契约整条打死，
+    白名单用户的私聊全被静默丢弃（2026-12-13/14 实际发生）。
+    """
+    adapter = _make_adapter(
+        admin_users=[123456789], dm_policy="allowlist", allow_from=[99999999]
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 99999999,
+                "message": [{"type": "text", "data": {"text": "你好"}}],
+                "sender": {"nickname": "成员甲"},
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert captured, "allowlisted non-admin DM must be dispatched"
+    assert captured[0].text.startswith("[受限用户:仅问答]")
+    assert "你好" in captured[0].text
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any("dm rejected" in m for m in msgs), msgs
+
+
+def test_allowlisted_member_dm_slash_blocked(monkeypatch, caplog) -> None:
+    """白名单私聊的非管理员同样禁斜杠命令（不因私聊而升级权限）。"""
+    adapter = _make_adapter(
+        admin_users=[123456789], dm_policy="allowlist", allow_from=[99999999]
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 99999999,
+                "message": [{"type": "text", "data": {"text": "/new"}}],
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert not captured, "allowlisted member slash command must be dropped"
+    msgs = [r.getMessage() for r in caplog.records]
+    # 必须是「受限用户斜杠拦截」这一道门，而不是更早的私聊拒绝门——
+    # 否则本用例在旧行为（白名单私聊整条被拒）下也会假通过。
+    assert any("slash-command blocked" in m for m in msgs), msgs
+    assert not any("dm rejected" in m for m in msgs), msgs
+
+
+def test_allowlist_stranger_dm_still_rejected(monkeypatch, caplog) -> None:
+    """allowlist 档下不在 allow_from 里的私聊仍被拒（删二次拦截不等于放开）。"""
+    adapter = _make_adapter(
+        admin_users=[123456789], dm_policy="allowlist", allow_from=[99999999]
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 88888888,
+                "message": [{"type": "text", "data": {"text": "你好"}}],
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert not captured, "non-allowlisted DM must be dropped"
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("dm rejected" in m and "88888888" in m for m in msgs), msgs
+
+
+def test_admin_dm_unaffected(monkeypatch, caplog) -> None:
+    """管理员私聊不受影响：不加受限前缀、准入照旧（allowlist 档下管理员也须在 allow_from）。"""
+    adapter = _make_adapter(
+        admin_users=[123456789], dm_policy="allowlist", allow_from=[123456789]
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 123456789,
+                "message": [{"type": "text", "data": {"text": "你好"}}],
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert captured, "admin DM must be dispatched"
+    assert not captured[0].text.startswith("[受限用户:仅问答]")
+    assert "你好" in captured[0].text
+
+
+def test_open_dm_policy_allow_all_admits_member_as_restricted(
+    monkeypatch, caplog
+) -> None:
+    """dm_policy=open + allow-all opt-in：非管理员私聊按受限 member 放行。
+
+    这是删掉 role 二次拦截的连带效果——_dm_allowed 在 open+allow-all 下
+    对所有人返回 True，所以准入仍只有一道门、语义统一。
+    """
+    monkeypatch.setenv("ONEBOT_ALLOW_ALL_USERS", "true")
+    monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS", raising=False)
+    adapter = _make_adapter(admin_users=[123456789], dm_policy="open")
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 99999999,
+                "message": [{"type": "text", "data": {"text": "你好"}}],
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert captured, "open + allow-all must admit non-admin DM"
+    assert captured[0].text.startswith("[受限用户:仅问答]")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert not any("dm rejected" in m for m in msgs), msgs
+
+
+def test_open_dm_policy_without_optin_still_rejects_member(
+    monkeypatch, caplog
+) -> None:
+    """dm_policy=open 但没有 allow-all opt-in：非管理员私聊照旧被拒。"""
+    monkeypatch.delenv("ONEBOT_ALLOW_ALL_USERS", raising=False)
+    monkeypatch.delenv("GATEWAY_ALLOW_ALL_USERS", raising=False)
+    adapter = _make_adapter(admin_users=[123456789], dm_policy="open")
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+    captured: list = []
+
+    async def fake_handle_message(ev):
+        captured.append(ev)
+
+    adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+
+    async def run():
+        await adapter._process_message(
+            {
+                "message_type": "private",
+                "user_id": 99999999,
+                "message": [{"type": "text", "data": {"text": "你好"}}],
+                "self_id": 123456789,
+            }
+        )
+
+    with caplog.at_level(logging.INFO, logger="onebot_platform.adapter"):
+        asyncio.run(run())
+    assert not captured, "open without opt-in must reject non-admin DM"
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("dm rejected" in m for m in msgs), msgs
+
+
 def test_member_slash_command_blocked(monkeypatch) -> None:
     """普通用户斜杠命令（/help /new 等）直接丢弃。"""
     adapter = _make_adapter(admin_users=[123456789])
@@ -3365,7 +3570,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.14.0" in t for t in texts)
+    assert any("onebot-plugin v1.14.1" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:

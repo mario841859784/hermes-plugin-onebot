@@ -494,7 +494,8 @@ def classify_user_role(user_id: str, admin_users: set) -> str:
     """按 user_id 判定角色：'admin' | 'member'。
 
     管理员集合为空时视为无管理员（安全侧：全员 member）；空 user_id
-    一律 member。群内非管理员成员 = member（受限），私聊 member 直接拒。
+    一律 member。群内非管理员成员 = member（受限）；私聊准入由
+    adapter._dm_allowed 决定，非管理员白名单私聊同样是受限 member。
     """
     if not user_id:
         return "member"

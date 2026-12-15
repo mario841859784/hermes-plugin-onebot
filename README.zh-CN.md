@@ -260,14 +260,14 @@ SnowLuma 是 TS 运行时的 OneBot v11 实现，扩展 action 按 NapCat 命名
 | 角色 | 谁 | 群 @ | 私聊 | 能力 |
 |---|---|---|---|---|
 | admin | `extra.admin_users`（回退 `ONEBOT_ALLOWED_USERS`） | 全 | 允许 | 全部，含斜杠命令 |
-| member | 允许群内其他成员 | 受限 | 拒绝 | 仅限快速问答、看图、群总结 |
+| member | 其他白名单用户（允许群内成员，或 `dm_policy: allowlist` 下 `allow_from` 里的非管理员） | 受限 | 受限（仅 `allow_from` 里的 id） | 仅限快速问答、看图、群总结 |
 | unauthorized | 允许群 / 私聊名单之外 | 拦截 | 拒绝（配对关闭） | — |
 
 执行点：
 
-- member 群消息加 `[受限用户:仅问答]` 文本前缀，让 agent 套用软限制（只做快速问答/看图/群总结；不做文件/终端/配置/HA/跨平台/cron；已在平台提示里声明）
+- member 群消息**以及白名单内 member 私聊**加 `[受限用户:仅问答]` 文本前缀，让 agent 套用软限制（只做快速问答/看图/群总结；不做文件/终端/配置/HA/跨平台/cron；已在平台提示里声明）
 - member 斜杠命令（`/new`、`/model`、`/help` 等）在构造 `MessageEvent` 前被丢弃；路径样文本（`/tmp/x`）不受影响
-- member 私聊被拒
+- 非管理员私聊只经 `dm_policy: allowlist` + `allow_from` 放行；`dm_policy: open`（设计上仅管理员）下在构造事件前丢弃，除非显式设 `ONEBOT_ALLOW_ALL_USERS=true`（或 `GATEWAY_ALLOW_ALL_USERS=true`）开放全部——那时按受限 member 放行
 - 发给 member 的出站回复按敏感意图关键词扫描并打 WARNING 日志（审计，非硬拦截）
 
 ### 管理员本地斜杠命令

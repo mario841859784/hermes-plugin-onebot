@@ -1052,3 +1052,79 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
   - 新增 `test_final_send_t2i_card_schedules_reaction_clear` 覆盖 t2i 出口撤表情（渲染桩必须成功，失败会回退主路径测不到缺口）。
   - I-2 / S-2 / S-3 / Q-1 / Q-2 按评审裁定接受/记录，本次不动。
 
+## 32. 修复：白名单私聊被权限分级静默丢弃（2026-12-15，v1.14.1）
+
+### 现象
+
+`dm_policy: allowlist` + `allow_from: [10001, 10002, 10003]`（仅 10001 在 `admin_users`），
+但 10002 的私聊一直没有任何回复。gateway.log 证据：
+
+```
+2026-12-13 22:24:40 [onebot] dm from non-admin user 10002 rejected
+2026-12-14 20:44:59 [onebot] dm from non-admin user 10002 rejected
+2026-12-14 21:48:00/03 [onebot] dm from non-admin user 10002 rejected
+```
+
+### 根因
+
+入站私聊走两道门：先 `_dm_allowed`（三档策略，allowlist 就是 `allow_from`，
+已放行），紧接着权限分级又加了 `if chat_type == "dm" and role != "admin": return`。
+后一道门把 README 里写明的 allowlist 契约（「名单里的非管理员也能私聊」）
+整条打死——`allow_from` 的私聊位在 allowlist 档下永远不生效，且只在日志留
+一行 info，看起来像「没加白名单」。该门是 2026-08-13 群聊权限分级时顺手加的
+（当时目的是关掉私聊 pairing 入口），而 pairing 入口其实已由 `_dm_allowed`
+在 allowlist/open 档下关死，属重复拦截。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| adapter.py 入站 | 删掉 `role != "admin"` 的私聊二次拦截，私聊准入只由 `_dm_allowed` 决定（disabled/allowlist/open） |
+| adapter.py 受限标记 | `[受限用户:仅问答]` 前缀从「群聊 member」放宽到「member（含白名单私聊）」，白名单非管理员私聊同样只有软限制、不带 admin 能力 |
+| adapter.py 平台提示 | `platform_hint` 说明受限用户前缀同时覆盖群消息与白名单私聊 |
+| README 双语 | 权限分层表 member 行的私聊列由「拒绝」改为「受限（仅 allow_from）」；执行点补非管理员私聊准入条件 |
+| 版本 | plugin.yaml / PLUGIN_VERSION / dashboard manifest → 1.14.1 |
+| 过期注释 | `enforces_own_access_policy` / `classify_user_role` 里「私聊仅管理员」「私聊 member 直接拒」改成与新语义一致 |
+
+**`dm_policy: open` 的行为**：`open` 档默认仍只放行 `admin_users`；只有显式设置
+`ONEBOT_ALLOW_ALL_USERS=true`（或 `GATEWAY_ALLOW_ALL_USERS=true`）时 `_dm_allowed`
+才对所有私聊返回 true——这类非管理员同样按受限 member 处理（带前缀、拦斜杠）。
+删掉二次拦截后这条路径也一致生效，不再是「allowlist 专属」。
+
+斜杠命令拦截未动：白名单私聊里的 `/new` `/model` 等仍在构造事件前丢弃，
+私聊不构成权限升级。
+
+### 测试
+
+新增 6 条：
+
+| 用例 | 覆盖 |
+|---|---|
+| `test_allowlisted_member_dm_dispatched` | allowlist + 非管理员 → 事件构造成功、带 `[受限用户:仅问答]` 前缀、日志无 `dm rejected` |
+| `test_allowlisted_member_dm_slash_blocked` | 同身份 `/new` 仍丢弃，且 caplog 断言走的是 `slash-command blocked` 这道门（避免在旧行为下假通过） |
+| `test_allowlist_stranger_dm_still_rejected` | allowlist 档不在 `allow_from` 的 id 仍被拒（删二次拦截 ≠ 放开） |
+| `test_admin_dm_unaffected` | 管理员私聊不带受限前缀 |
+| `test_open_dm_policy_allow_all_admits_member_as_restricted` | `open` + `ONEBOT_ALLOW_ALL_USERS=true` 时非管理员按受限 member 放行 |
+| `test_open_dm_policy_without_optin_still_rejects_member` | `open` 无 opt-in 时非管理员仍被拒 |
+
+- 鉴别力：6 条里 5 条在上游 main 基线上失败，`test_admin_dm_unaffected` 基线也通过
+  （管理员路径本就没变）。
+- 完整：**257 passed, 1 skipped, 3 failed**；同环境上游 main（b6069a3）基线
+  **251 passed, 1 skipped, 3 failed**。净增 6 passed，失败集合完全相同
+  （3 条 `test_dashboard_config_*`，因核心 `hermes_cli.plugins_settings._field_type`
+  已被上游移除，非本次引入）。
+- 环境备注：本机 pytest 需临时 venv（基于工具链 python 3.14 + pytest/pytest-asyncio/pillow/fonttools/aiohttp/fastapi），
+  `PYTHONPATH` 追加 pm-runtime 代次 site-packages，`HERMES_AGENT_HOME` 指向
+  `~/.hermes/hermes-agent`，从 `tests/` 目录跑。
+
+### 真实配置 dry-run（不碰线上进程）
+
+用真实 `platforms.onebot.extra` 配置构造适配器，喂一条私聊事件，只跑到入站分支，
+不连 WS、不发消息：
+
+| 输入 | 修复前 | 修复后 |
+|---|---|---|
+| 10002「在吗」 | dropped | `[受限用户:仅问答]` + `<user_message qq="10002" …>` 事件 |
+| 10003「在吗」 | dropped | 同上（受限事件） |
+| 999999999（陌生人） | dropped | dropped |
+| 10002 `/new` | blocked | blocked |
