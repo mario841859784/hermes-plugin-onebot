@@ -1128,3 +1128,31 @@ PR #3 review 的三项代码遗留（第 4 项真机验证不在本次范围）�
 | 10003「在吗」 | dropped | 同上（受限事件） |
 | 999999999（陌生人） | dropped | dropped |
 | 10002 `/new` | blocked | blocked |
+
+## 33. 修复：宿主 1.0 下 dashboard 导入兼容断点（2026-12-18，v1.14.2）
+
+### 现象
+
+Hermes 宿主 1.0 把 `hermes_cli.plugins_settings` 从单模块重构为包后，dashboard
+三个 `test_dashboard_config_*` 用例全部 ImportError：
+`from hermes_cli.plugins_settings import _manifest_config_schema`、
+`... import _field_type, secret_env_name` 在新宿主上取不到这两个私有符号。
+
+### 根因
+
+宿主 1.0 中 `_field_type` 与 `_manifest_config_schema` 移入
+`hermes_cli/plugins_settings/fields.py`，包 `__init__` 只再导出
+`plugin_settings_fields` / `save_plugin_settings` / `secret_env_name` 三个公开 API；
+旧宿主的单模块里这些名字仍可用。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| dashboard/plugin_api.py | 两处导入改双链：先 `hermes_cli.plugins_settings.fields`（宿主 1.0 包路径），ImportError 回退 `hermes_cli.plugins_settings`（旧宿主单模块路径） |
+| plugin.yaml | version → 1.14.2 |
+
+- 方案裁决：不改用公开 API `plugin_settings_fields`（需适配 `_effective_config`
+  的 schema 驱动逻辑，改动面更大），按任务书采用双链导入。
+- 测试：全量套件 0 failed / passed ≥257 / skipped 4（DejaVu 字体路径 Linux
+  硬编码，macOS 必 skip，环境事实不变）。
