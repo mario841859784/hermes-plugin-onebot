@@ -52,7 +52,12 @@ def _plugin_dir() -> Path:
 
 
 def _schema() -> Dict[str, Dict[str, Any]]:
-    from hermes_cli.plugins_settings import _manifest_config_schema
+    # 宿主 1.0 把 plugins_settings 重构为包（fields.py），旧宿主为单模块；
+    # 双链导入：先新包路径，ImportError 回退旧模块路径。
+    try:
+        from hermes_cli.plugins_settings.fields import _manifest_config_schema
+    except ImportError:
+        from hermes_cli.plugins_settings import _manifest_config_schema
 
     return _manifest_config_schema(_plugin_dir())
 
@@ -63,7 +68,10 @@ def _effective_config() -> Dict[str, Any]:
     secret 字段脱敏为 ``has_<key>`` 布尔（值只存 .env，永不回显）。
     """
     from hermes_cli.config import get_env_value, load_config_readonly
-    from hermes_cli.plugins_settings import _field_type, secret_env_name
+    try:
+        from hermes_cli.plugins_settings.fields import _field_type, secret_env_name
+    except ImportError:
+        from hermes_cli.plugins_settings import _field_type, secret_env_name
     from hermes_cli.plugins_state import _plugin_settings_entry
 
     schema = _schema()
