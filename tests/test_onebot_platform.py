@@ -3570,7 +3570,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.14.2" in t for t in texts)
+    assert any("onebot-plugin v1.14.3" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:
@@ -6007,7 +6007,9 @@ def test_inbound_stickers_stitched_into_one_grid(monkeypatch, tmp_path) -> None:
     )
     for i, name in ((2, "s1.png"), (3, "s2.png"), (4, "s3.png")):
         assert f"[表情{i}] {tmp_path / name}" in note
-    assert len(ev.media_urls) == 2 and ev.media_types == ["image", "image"]
+    # issue #8：拼图（grid_*.jpg）与单独附图按实际扩展名给出标准 MIME
+    assert len(ev.media_urls) == 2 and ev.media_types == ["image/jpeg", "image/png"]
+    assert all(t.startswith("image/") for t in ev.media_types)
     assert Path(ev.media_urls[0]).name.startswith("grid_")
     assert ev.media_urls[1] == str(tmp_path / "shot.png")
 
@@ -6026,6 +6028,54 @@ def test_single_sticker_gets_path_note_without_grid(monkeypatch, tmp_path) -> No
     assert body.endswith("哈哈[表情1]\n")
     assert note == f"（表情原文件路径：[表情1] {tmp_path / 'alone.png'}）"
     assert ev.media_urls == [str(tmp_path / "alone.png")]
+
+
+def test_event_media_types_are_standard_image_mime(monkeypatch, tmp_path) -> None:
+    """issue #8：交给网关的 media_types 是标准 image/* MIME（按扩展名推断，无法识别回落
+    image/jpeg）；内部 _parse_message_array / _last_image_path 仍按 "image" 记录。"""
+    from PIL import Image
+
+    for filename, expected in (
+        ("pic.jpg", "image/jpeg"),
+        ("pic.png", "image/png"),
+        ("pic_noext", "image/jpeg"),
+    ):
+        adapter = _make_adapter(admin_users=[123456789])
+        adapter._ws = _FakeWS(adapter)
+        captured: list = []
+
+        async def fake_handle_message(ev):
+            captured.append(ev)
+
+        async def fake_resolve(url, file, filename=filename):
+            if not url:
+                return None
+            p = tmp_path / filename
+            if filename.endswith(".jpg"):
+                Image.new("RGB", (30, 30), "green").save(p, format="JPEG")
+            elif filename.endswith(".png"):
+                Image.new("RGB", (30, 30), "green").save(p, format="PNG")
+            else:
+                p.write_bytes(b"raw")
+            return str(p)
+
+        adapter.handle_message = fake_handle_message  # type: ignore[method-assign]
+        monkeypatch.setattr(adapter, "_resolve_image", fake_resolve)
+        seg = {"type": "image", "data": {"url": f"https://cdn/{filename}", "file": filename, "sub_type": 0}}
+        asyncio.run(
+            adapter._process_message(
+                {
+                    "message_type": "private",
+                    "user_id": 123456789,
+                    "self_id": 123456789,
+                    "message": [{"type": "text", "data": {"text": "看"}}, seg],
+                }
+            )
+        )
+        assert captured and captured[0].media_types == [expected]
+        assert adapter._last_image_path.get("private:123456789") == str(tmp_path / filename)
+        _, _, internal_types, _ = asyncio.run(adapter._parse_message_array([seg]))
+        assert internal_types == ["image"]
 
 
 def test_cq_mface_and_image_marks_follow_raw_order(monkeypatch, tmp_path) -> None:

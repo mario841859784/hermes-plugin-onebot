@@ -114,7 +114,7 @@ IMAGE_MAX_BYTES = 8 * 1024 * 1024  # skip absurdly large CQ image downloads
 MEDIA_MAX_BYTES = 20 * 1024 * 1024  # voice/video/file base64 cap (NapCat upload)
 MAX_MESSAGE_LENGTH = 4000  # QQ per-message cap (UTF-16-ish, keep safe)
 
-PLUGIN_VERSION = "1.14.2"
+PLUGIN_VERSION = "1.14.3"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -1809,6 +1809,18 @@ class OneBotAdapter(BasePlatformAdapter):
                 if rewritten is None:
                     return
                 text = rewritten
+            # issue #8：插件内部用裸 "image" 标记图片（拼图/记录/语音判定都依赖它），
+            # 交给网关前必须换成标准 MIME——核心按 startswith("image/") 判定，裸
+            # "image" 会让图片掉进文档分支、native 图片输入不生效。只在此事件边界转换。
+            media_types = [
+                (
+                    (mimetypes.guess_type(media_urls[i])[0] if i < len(media_urls) else None)
+                    or "image/jpeg"
+                )
+                if t == "image"
+                else t
+                for i, t in enumerate(media_types)
+            ]
             event = MessageEvent(
                 text=text,
                 message_type=(

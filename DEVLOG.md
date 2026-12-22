@@ -1156,3 +1156,36 @@ Hermes 宿主 1.0 把 `hermes_cli.plugins_settings` 从单模块重构为包后�
   的 schema 驱动逻辑，改动面更大），按任务书采用双链导入。
 - 测试：全量套件 0 failed / passed ≥257 / skipped 4（DejaVu 字体路径 Linux
   硬编码，macOS 必 skip，环境事实不变）。
+
+## 34. 修复：入站图片 media_types 为裸 "image" 导致 native 图片输入不生效（2026-12-23，v1.14.3，issue #8）
+
+### 现象
+
+入站图片交给 Hermes 网关时，附件 MIME 是裸 `"image"`。核心
+`gateway/run.py` 的 `_event_media_kind_is` 优先看每个附件 MIME，非空时只用
+`startswith("image/")` 判定，`"image"` 不匹配 → 图片被归到文档分支，跳过
+native 图片路由（模型只能调 `vision_analyze`）。
+
+### 根因
+
+`adapter.py` 的 `_parse_content` / `_parse_message_array` 给图片
+`media_types.append("image")`，插件内部拼图、`/ocr`（`_last_image_path`）、
+`_budget_pictures` 等都用 `t == "image"` 识别图片；这个内部标记被原样塞进了
+`MessageEvent.media_types`，越过了网关的 `image/` 前缀判定。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| adapter.py | `MessageEvent(...)` 构造前（`_budget_pictures` 之后）把 `media_types` 中的 `"image"` 转成标准 MIME：`mimetypes.guess_type(media_urls[i])[0] or "image/jpeg"`（下标越界同样回落 `image/jpeg`）；其余类型原样保留。只在事件边界转换，不动内部 `"image"` 标记与 `_parse_content` / `_parse_message_array` / `_last_image_path` / `_budget_pictures` |
+| tests/test_onebot_platform.py | 既有拼图断言 `["image","image"]` → `["image/jpeg","image/png"]`（grid_*.jpg + shot.png）；新增 `test_event_media_types_are_standard_image_mime`（jpg→image/jpeg、png→image/png、无扩展名→回退 image/jpeg，并断言内部解析仍返回 `"image"`、`_last_image_path` 仍记录路径） |
+| plugin.yaml / adapter.py PLUGIN_VERSION / dashboard/manifest.json / 版本断言测试 | 1.14.2 → 1.14.3 |
+
+- 全局 grep 确认 `MessageEvent(` 构造点只有一处，无遗漏。
+- 修复前会失败的新/改用例：`test_inbound_stickers_stitched_into_one_grid`
+  （旧行为返回裸 `"image"`）与 `test_event_media_types_are_standard_image_mime`
+  （实测临时去掉转换逻辑后 2 failed / 10 passed）。
+- 测试：全量套件 `261 passed, 1 skipped, 0 failed`（跳过项为 DejaVu 字体路径
+  Linux 硬编码）；同步后 main（含 v1.14.2 的 dashboard 双链导入修复 c963af7）
+  基线即 0 failed，§32 遗留的 3 条 `test_dashboard_config_*` 已由该修复消解，
+  失败集合未扩大。
