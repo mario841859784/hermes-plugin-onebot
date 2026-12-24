@@ -3092,6 +3092,239 @@ def test_parse_content_sticker_cq_path(monkeypatch) -> None:
     assert types == ["image", "image"]
 
 
+def test_parse_message_array_forward_expands_messages(monkeypatch) -> None:
+    """段数组路径：forward 段经 get_forward_msg 展开为「昵称: 内容」多行文本。"""
+    adapter = _make_adapter()
+    calls: list = []
+
+    async def fake_call_action(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        assert action == "get_forward_msg"
+        return {
+            "messages": [
+                {
+                    "sender": {"nickname": "小明", "user_id": 111},
+                    "message": [{"type": "text", "data": {"text": "你好"}}],
+                },
+                {
+                    "sender": {"nickname": "小红", "user_id": 222},
+                    "message": [{"type": "text", "data": {"text": "在吗"}}],
+                },
+            ]
+        }
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, media, types, _ = asyncio.run(
+        adapter._parse_message_array(
+            [
+                {"type": "text", "data": {"text": "你看这个"}},
+                {"type": "forward", "data": {"resid": "fw-1"}},
+            ]
+        )
+    )
+    assert calls == [("get_forward_msg", {"id": "fw-1"})]
+    assert text == "你看这个[合并转发]\n小明: 你好\n小红: 在吗"
+    assert media == []
+    assert types == []
+
+
+def test_parse_content_cq_forward_expands_nodes(monkeypatch) -> None:
+    """CQ 字符串路径：forward 码展开 node 列表，id 参数失败回退 message_id。"""
+    adapter = _make_adapter()
+    calls: list = []
+
+    async def fake_call_action(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        if "id" in params:
+            raise RuntimeError("id not supported")
+        return {
+            "message": [
+                {"type": "node", "data": {"nickname": "甲", "content": "第一句"}},
+                {
+                    "type": "node",
+                    "data": {
+                        "nickname": "乙",
+                        "content": [{"type": "text", "data": {"text": "第二句"}}],
+                    },
+                },
+            ]
+        }
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, media, types = asyncio.run(adapter._parse_content("你看这个[CQ:forward,id=fw2]"))
+    assert calls == [
+        ("get_forward_msg", {"id": "fw2"}),
+        ("get_forward_msg", {"message_id": "fw2"}),
+    ]
+    assert text == "你看这个[合并转发]\n甲: 第一句\n乙: 第二句"
+    assert media == []
+    assert types == []
+
+
+def test_forward_nesting_depth_limit(monkeypatch) -> None:
+    """嵌套转发最多展开 3 层，超限仅留 [合并转发] 占位且不再请求。"""
+    adapter = _make_adapter()
+    fetched: list = []
+    tree = {
+        "f0": [
+            {
+                "sender": {"nickname": "A"},
+                "message": [
+                    {"type": "text", "data": {"text": "L0"}},
+                    {"type": "forward", "data": {"id": "f1"}},
+                ],
+            }
+        ],
+        "f1": [
+            {
+                "sender": {"nickname": "B"},
+                "message": [{"type": "forward", "data": {"id": "f2"}}],
+            }
+        ],
+        "f2": [
+            {
+                "sender": {"nickname": "C"},
+                "message": [{"type": "forward", "data": {"id": "f3"}}],
+            }
+        ],
+        "f3": [
+            {
+                "sender": {"nickname": "D"},
+                "message": [{"type": "text", "data": {"text": "DEEP"}}],
+            }
+        ],
+    }
+
+    async def fake_call_action(action, params, timeout=30.0):
+        fid = params.get("id")
+        fetched.append(fid)
+        return {"messages": tree[fid]}
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, media, types, _ = asyncio.run(
+        adapter._parse_message_array([{"type": "forward", "data": {"id": "f0"}}])
+    )
+    assert fetched == ["f0", "f1", "f2"]
+    assert "A: L0" in text
+    assert "B: " in text
+    assert "C: [合并转发]" in text
+    assert "DEEP" not in text
+    assert media == [] and types == []
+
+
+def test_forward_truncates_long_content(monkeypatch) -> None:
+    """单条超长节点按总字符上限截断并附截断标记。"""
+    adapter = _make_adapter()
+
+    async def fake_call_action(action, params, timeout=30.0):
+        return {
+            "messages": [
+                {
+                    "sender": {"nickname": "话痨"},
+                    "message": [{"type": "text", "data": {"text": "字" * 5000}}],
+                }
+            ]
+        }
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, _, _ = asyncio.run(
+        adapter._parse_content("[CQ:forward,id=long]")
+    )
+    assert text.startswith("[合并转发]\n话痨: ")
+    assert text.endswith("…[合并转发内容已截断]")
+    assert len(text) <= 4000 + len("…[合并转发内容已截断]")
+
+
+def test_forward_node_count_truncates(monkeypatch) -> None:
+    """节点数超过上限时只保留前 50 条并附截断标记。"""
+    adapter = _make_adapter()
+
+    async def fake_call_action(action, params, timeout=30.0):
+        return {
+            "messages": [
+                {
+                    "sender": {"nickname": f"u{i}"},
+                    "message": [{"type": "text", "data": {"text": f"m{i}"}}],
+                }
+                for i in range(60)
+            ]
+        }
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, _, _ = asyncio.run(adapter._parse_content("[CQ:forward,id=many]"))
+    assert "u49: m49" in text
+    assert "u50: m50" not in text
+    assert text.endswith("…[合并转发内容已截断]")
+
+
+def test_forward_failure_degrades_without_raising(monkeypatch) -> None:
+    """API 异常 / 空响应 / id 缺失均降级 [合并转发]，后续正文不受影响。"""
+    adapter = _make_adapter()
+    calls: list = []
+
+    async def fake_call_action(action, params, timeout=30.0):
+        calls.append((action, dict(params)))
+        if "empty" in params.values():
+            return {}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    text, media, types, _ = asyncio.run(
+        adapter._parse_message_array(
+            [
+                {"type": "text", "data": {"text": "你看这个"}},
+                {"type": "forward", "data": {"id": "bad"}},
+                {"type": "text", "data": {"text": "后面还有"}},
+            ]
+        )
+    )
+    assert text == "你看这个[合并转发]后面还有"
+    assert media == [] and types == []
+    assert len(calls) == 2  # id + message_id 各一次
+
+    text, _, _, _ = asyncio.run(
+        adapter._parse_message_array([{"type": "forward", "data": {"id": "empty"}}])
+    )
+    assert text == "[合并转发]"
+    assert len(calls) == 4
+
+    text, _, _, _ = asyncio.run(
+        adapter._parse_message_array([{"type": "forward", "data": {}}])
+    )
+    assert text == "[合并转发]"
+    assert len(calls) == 4  # id 缺失不发请求
+
+
+def test_cq_forward_media_placeholders_aligned(monkeypatch) -> None:
+    """转发节点内图片进 media_urls，编号顺序与正文占位顺序一致。"""
+    from onebot_platform import onebot_utils as ou
+
+    adapter = _make_adapter()
+
+    async def fake_call_action(action, params, timeout=30.0):
+        return {
+            "message": [
+                {
+                    "type": "node",
+                    "data": {"nickname": "甲", "content": "[CQ:image,url=https://cdn/fwd.png]"},
+                }
+            ]
+        }
+
+    async def fake_resolve(url, file):
+        return "/tmp/fwd.png" if "fwd" in url else "/tmp/top.png"
+
+    monkeypatch.setattr(adapter, "_call_action", fake_call_action)
+    monkeypatch.setattr(adapter, "_resolve_image", fake_resolve)
+    raw = "[CQ:forward,id=fw][CQ:image,url=https://cdn/top.png]"
+    text, media, types = asyncio.run(adapter._parse_content(raw))
+    assert media == ["/tmp/fwd.png", "/tmp/top.png"]
+    assert types == ["image", "image"]
+    numbered, kinds = ou.number_pictures(text)
+    assert numbered == "[合并转发]\n甲: [图片1][图片2]"
+    assert kinds == ["photo", "photo"]
+
+
 def test_rate_limited_sliding_window_and_notice() -> None:
     """回移 dsh rateLimitPerMinute：60s 窗口计数、超限丢弃、每窗口一条提示、0 关闭。"""
     adapter = _make_adapter(rate_limit_per_minute=2)
@@ -3570,7 +3803,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.14.3" in t for t in texts)
+    assert any("onebot-plugin v1.14.4" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:

@@ -1189,3 +1189,45 @@ native 图片路由（模型只能调 `vision_analyze`）。
   Linux 硬编码）；同步后 main（含 v1.14.2 的 dashboard 双链导入修复 c963af7）
   基线即 0 failed，§32 遗留的 3 条 `test_dashboard_config_*` 已由该修复消解，
   失败集合未扩大。
+
+## 35. 修复：入站 QQ 合并转发聊天记录对 agent 不可见（2026-12-25，v1.14.4）
+
+### 现象
+
+私聊收到一条合并转发聊天记录后，bot 只看到正文「你看这个」，回复
+「我这边没有收到图片或文件，"你看这个"后面是空的」；转发内的聊天记录
+完全未注入消息文本。
+
+### 根因
+
+- 段数组路径：`adapter.py` 的 `_parse_message_array` 没有 `forward` 分支，
+  `{"type":"forward","data":{"id":...}}` 落入「未知段类型: 忽略」。
+- CQ 字符串路径：`adapter.py` 的 `_parse_content` 仅把
+  `[CQ:forward,id=...]` 替换为 `[合并转发:<id>]`，不调 API 取内容。
+- `DEVLOG §7` 提到的旧 `adapter._expand_forward` 实为旧 fork 记录，当前
+  仓库及 git 历史中均无该实现（`git grep _expand_forward 08f1e87` 仅命中
+  DEVLOG）。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| adapter.py | 新增 `FORWARD_MAX_DEPTH=3` / `FORWARD_MAX_NODES=50` / `FORWARD_MAX_CHARS=4000` / `FORWARD_TRUNCATED_SUFFIX`；新增 `_fetch_forward_nodes`（`get_forward_msg` 先试 `id` 再回退 `message_id`，每次展开最多 2 次调用）、`_forward_node_parts`（兼容 `data["messages"]` 的 sender+message 与 `data["message"]` 的 node 节点，内容可为段数组或 CQ 字符串）、`_expand_forward`（首行 `[合并转发]`、每节点 `昵称: 内容`，失败/空响应/缺 id 降级 `[合并转发]`，超节点数或总字符截断附 `…[合并转发内容已截断]`，节点内容递归复用现有 `_parse_message_array`/`_parse_content`，媒体合并进 media_urls/media_types）；`_parse_content` 增加 `forward_depth=0` 并替换 CQ forward 为展开文本；`_parse_message_array` 增加 `forward_depth=0` 并处理 `forward` 段（兼容 id/resid/message_id）；`_parse_content` 媒体按原始位置排序以对齐转发内图片占位与媒体列表 |
+| tests/test_onebot_platform.py | 新增 7 个用例：数组 forward 展开、CQ forward 展开 + `id`→`message_id` 回退、嵌套深度上限、超长截断、节点数截断、API 异常/空响应/缺 id 降级、转发媒体占位编号对齐 |
+| plugin.yaml / adapter.py `PLUGIN_VERSION` / dashboard/manifest.json / 版本断言测试 | 1.14.3 → 1.14.4 |
+
+- 对外签名仅新增带默认值的 `forward_depth` 参数，返回值形状不变。
+- 无法从仓库根直接跑 pytest（pytest 9 将带根 `__init__.py` 的插件仓识别为
+  Package collector，setup 阶段报 `attempted relative import with no known
+  parent package`，见 `.expert-review/test-handoff-v1141.md`）；改用临时
+  副本 harness（复制 tests/dashboard 到 /tmp、仅改临时 conftest 的 `_REPO_ROOT`
+  指向本仓，仓库布局与 conftest 未改）验证。
+
+### 验证
+
+- 仓库直接跑定向测试：18 errors（pytest Package collector 环境问题，与用例无关）。
+- 临时副本 harness 定向：`pytest tests/test_onebot_platform.py -q -k forward`
+  → `18 passed, 251 deselected`。
+- 临时副本 harness 全量：`pytest tests/test_onebot_platform.py -q`
+  → `268 passed, 1 skipped, 1 warning`（跳过项为 DejaVu 字体路径环境条件）。
+- 完整命令与失败证据见 `.expert-review/forward-expansion.md`。

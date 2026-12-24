@@ -114,7 +114,12 @@ IMAGE_MAX_BYTES = 8 * 1024 * 1024  # skip absurdly large CQ image downloads
 MEDIA_MAX_BYTES = 20 * 1024 * 1024  # voice/video/file base64 cap (NapCat upload)
 MAX_MESSAGE_LENGTH = 4000  # QQ per-message cap (UTF-16-ish, keep safe)
 
-PLUGIN_VERSION = "1.14.3"
+FORWARD_MAX_DEPTH = 3
+FORWARD_MAX_NODES = 50
+FORWARD_MAX_CHARS = 4000
+FORWARD_TRUNCATED_SUFFIX = "…[合并转发内容已截断]"
+
+PLUGIN_VERSION = "1.14.4"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -2177,7 +2182,123 @@ class OneBotAdapter(BasePlatformAdapter):
                 return f"❌ OCR 失败：{e}"
         return None
 
-    async def _parse_content(self, raw: str) -> Tuple[str, List[str], List[str]]:
+    async def _fetch_forward_nodes(self, forward_id: str) -> List[Any]:
+        """调 get_forward_msg 取转发节点；id / message_id 参数各试一次。"""
+        data: Dict[str, Any] = {}
+        for params in ({"id": forward_id}, {"message_id": forward_id}):
+            try:
+                data = await self._call_action("get_forward_msg", params, timeout=15.0)
+            except Exception as e:
+                logger.debug("[onebot] get_forward_msg(%s) failed: %s", params, e)
+                data = {}
+                continue
+            if isinstance(data, dict) and (data.get("messages") or data.get("message")):
+                break
+            data = {}
+        if not isinstance(data, dict):
+            return []
+        nodes = data.get("messages") or data.get("message")
+        return nodes if isinstance(nodes, list) else []
+
+    def _forward_node_parts(self, item: Any) -> Tuple[str, Any]:
+        """兼容 messages 消息对象与 node 节点两种结构，取 (昵称, 内容)。"""
+        if not isinstance(item, dict):
+            return "", None
+        if item.get("type") == "node" and isinstance(item.get("data"), dict):
+            d = item["data"]
+            name = (
+                d.get("nickname")
+                or d.get("name")
+                or d.get("card")
+                or d.get("user_id")
+                or d.get("uin")
+                or ""
+            )
+            return str(name), d.get("content")
+        sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+        name = (
+            sender.get("nickname")
+            or sender.get("card")
+            or sender.get("user_id")
+            or item.get("nickname")
+            or item.get("user_id")
+            or ""
+        )
+        content = item.get("message")
+        if content is None:
+            content = item.get("content")
+        return str(name), content
+
+    async def _expand_forward(
+        self, forward_id: str, group_id: str, depth: int
+    ) -> Tuple[str, List[str], List[str]]:
+        """展开一条合并转发为「昵称: 内容」多行文本与媒体；失败降级 [合并转发]。"""
+        if not forward_id or depth >= FORWARD_MAX_DEPTH:
+            return "[合并转发]", [], []
+        try:
+            nodes = await self._fetch_forward_nodes(forward_id)
+        except Exception as e:
+            logger.info("[onebot] forward %s fetch failed: %s", forward_id, e)
+            nodes = []
+        if not nodes:
+            return "[合并转发]", [], []
+        u = _load_onebot_utils()
+        lines = ["[合并转发]"]
+        total = len(lines[0])
+        media_urls: List[str] = []
+        media_types: List[str] = []
+        truncated = False
+        for idx, item in enumerate(nodes):
+            if idx >= FORWARD_MAX_NODES:
+                truncated = True
+                break
+            name, content = self._forward_node_parts(item)
+            media_before = len(media_urls)
+            try:
+                if isinstance(content, list):
+                    node_text, n_urls, n_types, _ = await self._parse_message_array(
+                        content, group_id, forward_depth=depth + 1
+                    )
+                elif isinstance(content, str):
+                    node_text, n_urls, n_types = await self._parse_content(
+                        content, forward_depth=depth + 1
+                    )
+                else:
+                    node_text, n_urls, n_types = "", [], []
+            except Exception as e:
+                logger.debug("[onebot] forward node parse failed: %s", e)
+                del media_urls[media_before:]
+                del media_types[media_before:]
+                continue
+            media_urls.extend(n_urls)
+            media_types.extend(n_types)
+            name = re.sub(r"\s+", " ", name).strip() or "未知"
+            node_text = node_text.strip()
+            if not node_text:
+                del media_urls[media_before:]
+                del media_types[media_before:]
+                continue
+            line = f"{name}: {node_text}"
+            if total + 1 + len(line) > FORWARD_MAX_CHARS:
+                remaining = FORWARD_MAX_CHARS - total - 1
+                if remaining > 0:
+                    kept = line[:remaining].replace(u.PHOTO_MARK, "").replace(u.STICKER_MARK, "")
+                    if kept:
+                        lines.append(kept)
+                del media_urls[media_before:]
+                del media_types[media_before:]
+                truncated = True
+                break
+            lines.append(line)
+            total += 1 + len(line)
+        text = "\n".join(lines)
+        if truncated:
+            text += FORWARD_TRUNCATED_SUFFIX
+        return text, media_urls, media_types
+
+    async def _parse_content(
+        self, raw: str, forward_depth: int = 0
+    ) -> Tuple[str, List[str], List[str]]:
         """Convert a raw CQ-encoded message to (text, media_paths, media_types).
 
         Images with a downloadable url are fetched into a temp dir so the
@@ -2185,8 +2306,7 @@ class OneBotAdapter(BasePlatformAdapter):
         to 16 kHz mono WAV so the gateway's STT pipeline can transcribe
         them. Replies/at are normalized to plain text.
         """
-        media_urls: List[str] = []
-        media_types: List[str] = []
+        media_entries: List[Tuple[int, int, str, str]] = []
         u = _load_onebot_utils()
         # CQ:image / CQ:mface 一遍扫（按 raw 出现顺序同时填 media_urls，编号
         # 才能和附图一一对应）：每个 CQ 码记一个占位（成功=待编号字符，失败
@@ -2203,8 +2323,7 @@ class OneBotAdapter(BasePlatformAdapter):
             except Exception as e:
                 logger.debug("[onebot] picture download failed: %s", e)
             if path:
-                media_urls.append(path)
-                media_types.append("image")
+                media_entries.append((m.start(), len(media_entries), path, "image"))
                 image_marks.append(u.STICKER_MARK if u.is_sticker(kind, attrs) else u.PHOTO_MARK)
             else:
                 image_marks.append("[表情包]" if u.is_sticker(kind, attrs) else "[图片]")
@@ -2232,10 +2351,20 @@ class OneBotAdapter(BasePlatformAdapter):
             try:
                 path = await self._download_audio(url)
                 if path:
-                    media_urls.append(path)
-                    media_types.append("audio/wav")
+                    media_entries.append((m.start(), len(media_entries), path, "audio/wav"))
             except Exception as e:
                 logger.debug("[onebot] voice download failed: %s", e)
+
+        forwards: List[Tuple[str, int, str, List[str], List[str]]] = []
+        for m in u._CQ_FORWARD_RE.finditer(raw):
+            try:
+                ftext, f_urls, f_types = await self._expand_forward(
+                    m.group(1), "", forward_depth
+                )
+            except Exception as e:
+                logger.debug("[onebot] CQ forward expand failed: %s", e)
+                ftext, f_urls, f_types = "[合并转发]", [], []
+            forwards.append((m.group(0), m.start(), ftext, f_urls, f_types))
 
         marks = iter(image_marks)
         text = u._CQ_PICTURE_RE.sub(lambda m: next(marks, "[图片]"), raw)
@@ -2263,7 +2392,10 @@ class OneBotAdapter(BasePlatformAdapter):
                 text = text.replace(m.group(0), f"[文件:{fpath}]")
         text = u._CQ_FILE_RE.sub(u._cq_file_text, text)
         text = u._CQ_VIDEO_RE.sub("[视频]", text)
-        text = u._CQ_FORWARD_RE.sub(lambda m: f"[合并转发:{m.group(1)}]", text)
+        for match_text, pos, ftext, f_urls, f_types in forwards:
+            text = text.replace(match_text, ftext, 1)
+            for f_url, f_type in zip(f_urls, f_types):
+                media_entries.append((pos, len(media_entries), f_url, f_type))
         # 卡片（json/xml 段）→ [卡片:可读字段 · 链接]（回移 dsh PR #45）。
         # mface 表情包已在上方 CQ_PICTURE_RE 一遍扫里进编号/拼图管线。
         for m in u._CQ_JSON_RE.finditer(raw):
@@ -2276,10 +2408,13 @@ class OneBotAdapter(BasePlatformAdapter):
         text = u._CQ_ANY_RE.sub("", text)
         text = re.sub(r"[ \t]+", " ", text).strip()
         text = u._cq_unescape(text)
+        media_entries.sort(key=lambda e: (e[0], e[1]))
+        media_urls = [e[2] for e in media_entries]
+        media_types = [e[3] for e in media_entries]
         return text, media_urls, media_types
 
     async def _parse_message_array(
-        self, segments: List[dict], group_id: str = ""
+        self, segments: List[dict], group_id: str = "", forward_depth: int = 0
     ) -> Tuple[str, List[str], List[str], Optional[str]]:
         """从 OneBot 段数组解析 (text, media_urls, media_types, reply_id)。
 
@@ -2373,6 +2508,20 @@ class OneBotAdapter(BasePlatformAdapter):
                 text_parts.append(_load_onebot_utils().card_from_xml(data.get("data", "")))
             elif seg_type == "poke":
                 text_parts.append("[戳一戳]")
+            elif seg_type == "forward":
+                fid = str(
+                    data.get("id") or data.get("resid") or data.get("message_id") or ""
+                )
+                try:
+                    ftext, f_urls, f_types = await self._expand_forward(
+                        fid, group_id, forward_depth
+                    )
+                except Exception as e:
+                    logger.debug("[onebot] forward expand failed: %s", e)
+                    ftext, f_urls, f_types = "[合并转发]", [], []
+                text_parts.append(ftext)
+                media_urls.extend(f_urls)
+                media_types.extend(f_types)
             # 未知段类型: 忽略
         text = "".join(text_parts)
         text = re.sub(r"[ \t]+", " ", text).strip()
