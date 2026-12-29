@@ -135,6 +135,34 @@ def test_adapter_has_max_message_length() -> None:
     assert OneBotAdapter.MAX_MESSAGE_LENGTH == MAX_MESSAGE_LENGTH
 
 
+def test_bare_local_path_not_extracted_by_default(tmp_path) -> None:
+    path = tmp_path / "reading-list.md"
+    path.write_text("x", encoding="utf-8")
+    text = f"清单在 {path}，请查看。"
+    adapter = _make_adapter()
+    assert adapter.extract_local_files(text) == ([], text)
+
+
+def test_bare_local_path_extracted_when_enabled(tmp_path) -> None:
+    path = tmp_path / "reading-list.md"
+    path.write_text("x", encoding="utf-8")
+    text = f"清单在 {path}，请查看。"
+    adapter = _make_adapter(auto_send_local_paths=True)
+    files, cleaned = adapter.extract_local_files(text)
+    assert files == [str(path)]
+    assert str(path) not in cleaned
+    assert "请查看" in cleaned
+
+
+def test_media_directive_still_extracted(tmp_path) -> None:
+    path = tmp_path / "reading-list.md"
+    path.write_text("x", encoding="utf-8")
+    adapter = _make_adapter()
+    files, cleaned = adapter.extract_media(f"文件：MEDIA:{path}")
+    assert files == [(str(path), False)]
+    assert "MEDIA:" not in cleaned
+
+
 def test_cq_parse_at_and_face() -> None:
     adapter = _make_adapter()
     raw = "[CQ:at,qq=12345] 你好 [CQ:face,id=0]"
@@ -3803,7 +3831,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.14.4" in t for t in texts)
+    assert any("onebot-plugin v1.14.5" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:

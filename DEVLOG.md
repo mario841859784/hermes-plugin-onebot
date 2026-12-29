@@ -1231,3 +1231,39 @@ native 图片路由（模型只能调 `vision_analyze`）。
 - 临时副本 harness 全量：`pytest tests/test_onebot_platform.py -q`
   → `268 passed, 1 skipped, 1 warning`（跳过项为 DejaVu 字体路径环境条件）。
 - 完整命令与失败证据见 `.expert-review/forward-expansion.md`。
+
+## 36. 修复：回复正文裸本地路径被自动提取为附件发送（2026-12-29，v1.14.5）
+
+### 现象
+
+bot 回复正文只要出现磁盘上真实存在的本地绝对路径（如 `/…/reading-list.md`），
+Hermes 网关就会把该文件当附件发出去并从正文中删掉该路径，日志出现
+`[OneBot] extract_local_files found 1 file(s) in response`；用户因此收到
+额外文件。
+
+### 根因
+
+`hermes-agent 0.22.2` core `gateway/platforms/base.py:3366`
+`BasePlatformAdapter.extract_local_files(content)` 用正则匹配正文中的
+裸绝对路径/`~/`/盘符路径，`os.path.isfile` 存在即返回 `(文件列表, 删路径后的文本)`；
+同文件 `:4475-4507` `_extract_response_content` 调用它并经 `_deliver_attachments`
+发送附件。`OneBotAdapter` 继承 `BasePlatformAdapter`，未覆写该方法。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| adapter.py | `OneBotAdapter` 覆写 `extract_local_files`：默认返回 `([], content)`；`self._auto_send_local_paths`（来自合并后的 `extra`/`_hub_settings()`，默认 `False`）为真时委托 `BasePlatformAdapter.extract_local_files(content)`。`extract_media`（`MEDIA:`）与 `extract_images` 未动 |
+| plugin.yaml | `config_schema` 新增 `auto_send_local_paths`（bool，默认 `false`） |
+| README.zh-CN.md | 出站媒体小节补充默认行为与 `auto_send_local_paths` 开关说明 |
+| tests/test_onebot_platform.py | 新增 3 个用例：`test_bare_local_path_not_extracted_by_default`、`test_bare_local_path_extracted_when_enabled`、`test_media_directive_still_extracted` |
+| plugin.yaml / adapter.py `PLUGIN_VERSION` / dashboard/manifest.json / 版本断言测试 | 1.14.4 → 1.14.5 |
+
+### 验证
+
+- 临时副本 harness（复制 `tests/`、`dashboard/` 到 `/tmp/onebot_verify`，
+  仅改临时 `tests/conftest.py` 的 `_REPO_ROOT` 指向本仓，设
+  `HERMES_AGENT_HOME=/vol2/@appshare/Harness/workspace/project2/hermes-agent-0.22.2`）：
+  `~/.local/bin/pytest tests/test_onebot_platform.py -q` →
+  `271 passed, 1 skipped, 1 warning`（跳过项为 DejaVu 字体路径环境条件）；
+  基线 268 passed / 1 skipped，新增 3 个用例全部通过。

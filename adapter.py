@@ -119,7 +119,7 @@ FORWARD_MAX_NODES = 50
 FORWARD_MAX_CHARS = 4000
 FORWARD_TRUNCATED_SUFFIX = "…[合并转发内容已截断]"
 
-PLUGIN_VERSION = "1.14.4"
+PLUGIN_VERSION = "1.14.5"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -593,6 +593,8 @@ class OneBotAdapter(BasePlatformAdapter):
         except (TypeError, ValueError):
             self._segments_interval_ms = 0
         self._segments_interval_ms = max(0, min(self._segments_interval_ms, 3000))
+        # 默认关闭：回复正文里的裸本地路径不再自动当附件发（仅显式 MEDIA:/qq_send_file）。
+        self._auto_send_local_paths = bool(extra.get("auto_send_local_paths", False))
         # ffmpeg 启动探测只做一次（_check_ffmpeg 的实例级防重复 WARNING flag）
         self._ffmpeg_checked = False
         # T5：好友申请/群邀请审批台账（request 事件；flag -> record）。
@@ -604,6 +606,12 @@ class OneBotAdapter(BasePlatformAdapter):
         # send_model_picker 发送成功后落账；序号改写在插件层完成，网关保持
         # 原生 ``/model <名> --provider <slug>`` 链路（免疫网关 update 冲补丁）。
         self._model_picker_snapshots: Dict[str, Tuple[float, List[Tuple[str, str]]]] = {}
+
+    def extract_local_files(self, content: str) -> tuple[list[str], str]:
+        """默认不提取回复正文里的裸本地路径；开启 auto_send_local_paths 时沿用网关原行为。"""
+        if not self._auto_send_local_paths:
+            return [], content
+        return BasePlatformAdapter.extract_local_files(content)
 
     # ------------------------------------------------------------------
     # Connection lifecycle

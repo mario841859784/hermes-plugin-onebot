@@ -379,6 +379,8 @@ macOS 什么都不用装（系统自带的 Hiragino Sans GB / Songti SC、Menlo 
 | 文件 | `file` + `base64://` + `name` | 上限 20 MB |
 | 合并转发 | `send_forward_msg` + `node` | 仅群聊 |
 
+默认情况下，回复正文里出现的裸本地路径（如 `/path/reading-list.md`）**不会**被自动提取为附件，正文原样保留；只有显式的 `MEDIA:<路径>` 指令或 `qq_send_file` 工具才会发文件。需要恢复网关原有的「正文裸路径自动作为附件发送」行为时，在插件设置中打开 `auto_send_local_paths`（默认 `false`）。
+
 **合并转发**由 agent 侧的块触发：
 
 ```

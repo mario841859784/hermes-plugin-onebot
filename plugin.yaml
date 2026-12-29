@@ -1,7 +1,7 @@
 name: onebot-platform
 label: QQ (OneBot)
 kind: platform
-version: 1.14.4
+version: 1.14.5
 description: >
   QQ bot via the OneBot 11 protocol — compatible with NapCat, Lagrange,
   LLOneBot, go-cqhttp, SnowLuma. Reverse-WebSocket server or forward
@@ -82,6 +82,8 @@ config_schema:
   poke_reply: {type: bool, default: false, label: "被戳轻提示回复"}
   hot_reload: {type: bool, default: false, label: "热加载（仅开发）",
     description: "onebot_utils/t2i_render 改动免重启"}
+  auto_send_local_paths: {type: bool, default: false, label: "正文本地路径自动发文件",
+    description: "默认关闭：回复正文中的裸本地路径不会自动作为附件发送，仅显式 MEDIA:/qq_send_file 才发文件；开启后恢复网关裸路径自动附件"}
 
 python_dependencies:
   - "fonttools>=4,<5"
