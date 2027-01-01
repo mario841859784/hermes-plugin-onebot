@@ -131,7 +131,7 @@ gateway:
 | `group_policy` | `open` | `open` / `allowlist` / `disabled` |
 | `group_allow_from` | `[]` | `group_policy=allowlist` 时的允许群 id |
 | `admin_users` | `[]` | 管理员 QQ id；回退到 `ONEBOT_ALLOWED_USERS` |
-| `text_image_threshold` | `150` | 长回复分档阈值；`<=0` 关闭卡片与合并转发路径。旧配置里的 `split_length` 键被静默忽略——回复永不分段 |
+| `text_image_threshold` | `150` | 长回复分档阈值；`<=0` 关闭卡片与合并转发路径。旧配置里的 `split_length` 键被静默忽略——聊天流仍永不拆成多条气泡（`forward` 模式仅在合并转发记录内部按自然段拆节点） |
 | `long_reply_mode` | `image` | 超过 `text_image_threshold` 时的发送方式：`image`（默认，渲染文字图卡片）/ `forward`（QQ 合并转发聊天记录，群聊 `send_forward_msg`、私聊 `send_private_forward_msg`） |
 | `image_max_size` | `2048` | 入站图片长边上限（px）；`0` 保持原样 |
 | `image_attach_max` | `3` | 每条消息里单独附的照片数上限，其余进拼图 |
@@ -317,7 +317,7 @@ splitLength 拆除，方案 B：标点窗口里没有标点时会把词拦腰切
 - **≤ `text_image_threshold`**（默认 150）字：单条文本直接发。
 - **> `text_image_threshold`**：按 `long_reply_mode` 分流：
   - **`image`（默认）**：渲染成黑字白底文字图（800px 宽、CJK 字体回退链）单张图片发送。卡片总高上限 8000px——超限中止渲染，回退为整段单条纯文本（与渲染失败同一路径；不分段）。渲染失败回退单条整段文本。
-  - **`forward`**：改发 QQ 合并转发聊天记录（群聊走 `send_forward_msg`，私聊走 `send_private_forward_msg`）。正文经 `strip_markdown` 转为可复制纯文本，按自然段落拆为多个节点（单段超过 2000 字时按换行或硬边界切分，不截断不丢内容）；若带媒体附件则在合并转发成功后另用一条 `send_msg` 发送。合并转发失败时记 warning 并回退到 `image` 卡片，卡片渲染失败或超限时再落回单条纯文本。
+  - **`forward`**：改发单条 QQ 合并转发聊天记录气泡（群聊走 `send_forward_msg`，私聊走 `send_private_forward_msg`）。聊天流仍不会拆成多条气泡，仅在合并转发记录内部将经 `strip_markdown` 处理的可复制纯文本按自然段落拆为多个节点（单段超过 2000 字时按换行或硬边界切分，不截断不丢内容）。若带媒体附件则在合并转发成功后另用一条 `send_msg` 发送；若此时附件 `send_msg` 失败只记 warning，附件会丢但不重发正文（仍返回成功，避免网关重试导致正文重复）。合并转发超时（30s）视为投递不确定，记 warning 并返回不重试、不交由 delivery ledger 重投的失败，不回退到卡片或纯文本（防止慢桥晚到送达造成重复发送）；非超时失败仍记 warning 并回退到 `image` 卡片，卡片渲染失败或超限时再落回单条纯文本。
 
 `text_image_threshold: 0` 关闭长回复分档（无论 `long_reply_mode` 取何值，全部走单条文本）；调高调低该值可权衡消息条数与卡片/合并转发体验。
 

@@ -240,7 +240,7 @@ def _split_long_reply_chunks(
     chunks: List[str] = []
 
     for raw_para in paragraphs:
-        para = raw_para.strip("\n")
+        para = re.sub(r"^(?:[ \t]*\n)+", "", raw_para).rstrip("\n")
         if not para.strip():
             continue
         if len(para) <= limit:
@@ -3263,6 +3263,29 @@ class OneBotAdapter(BasePlatformAdapter):
                             fwd_ok = True
                         except asyncio.CancelledError:
                             raise
+                        except TimeoutError as e:
+                            # 30s 超时属于投递不确定窗口（慢桥可能稍后送达）：
+                            # 不回退 t2i/纯文本、不发媒体，返回带 "timed out" 且
+                            # retryable=False 的失败，宿主 _send_with_retry 会识别
+                            # 超时并不重试、不走纯文本回退，避免重复发正文。
+                            logger.warning(
+                                "[onebot] long-reply %s timed out for %s (%s) — "
+                                "not falling back to avoid duplicate delivery",
+                                fwd_action,
+                                chat_id,
+                                e or "timed out",
+                            )
+                            return SendResult(
+                                success=False,
+                                error=(
+                                    f"OneBot {fwd_action} timed out after 30s "
+                                    "(delivery uncertain)"
+                                ),
+                                retryable=False,
+                                # 让 gateway 的 delivery ledger 放弃本条重投：
+                                # 超时可能已送达，后续自动重投会重复发正文。
+                                raw_response={"permanent": True},
+                            )
                         except Exception as e:
                             logger.warning(
                                 "[onebot] long-reply %s failed (%s) — "
@@ -3271,18 +3294,19 @@ class OneBotAdapter(BasePlatformAdapter):
                                 e,
                             )
                         if fwd_ok:
-                            if isinstance(fwd_data, dict):
-                                mid = fwd_data.get("message_id")
-                            elif (
-                                isinstance(fwd_data, (int, str))
-                                and not isinstance(fwd_data, bool)
-                                and str(fwd_data).strip()
-                            ):
-                                mid = fwd_data
-                            else:
-                                mid = None
-                            if _buf_sent_flag and mid is not None:
-                                _buf_sent_ids.append((str(mid), raw_content))
+                            raw_mid = (
+                                fwd_data.get("message_id")
+                                if isinstance(fwd_data, dict)
+                                else fwd_data
+                            )
+                            mid = (
+                                raw_mid
+                                if isinstance(raw_mid, (int, str))
+                                and not isinstance(raw_mid, bool)
+                                and str(raw_mid).strip()
+                                else None
+                            )
+                            # 长回复合并转发在此提前返回，不进入下方 interim 合并缓冲。
                             if media_segments:
                                 media_params = dict(params)
                                 media_params["message"] = media_segments
@@ -3296,7 +3320,10 @@ class OneBotAdapter(BasePlatformAdapter):
                                     # 媒体缺失只记 warning，不影响已送达的返回结果。
                                     logger.warning(
                                         "[onebot] long-reply media attachments failed "
-                                        "after forward was delivered: %s",
+                                        "after forward was delivered "
+                                        "(chat=%s, attachments=%d): %s",
+                                        chat_id,
+                                        len(media_segments),
                                         e,
                                     )
                             if is_final:
@@ -3351,6 +3378,7 @@ class OneBotAdapter(BasePlatformAdapter):
             if not content and not media_segments:
                 if is_final:
                     await self._recall_loop_buffer(chat_id)
+                    self._schedule_reaction_clear(chat_id)
                 return SendResult(success=True, message_id=None)
 
             # 方案 B（dsh b19fa5e 回移，防异常分段）：正文不再按标点分段——
@@ -4216,7 +4244,9 @@ def _hub_settings() -> Dict[str, Any]:
     """Desktop/TUI 插件 hub 写入的设置（plugin.yaml config_schema 声明的键）。
 
     存于 config.yaml ``plugins.entries.onebot-platform.settings``；读失败
-    返回空 dict（hub 未使用时零影响）。__init__ 一次性读取，改后需重启。
+    返回空 dict（hub 未使用时零影响）。过滤值为 ``None`` 的键（与
+    dashboard/plugin_api.py 视图一致，显式 null 视作未设置并回落 extra /
+    default）。__init__ 一次性读取，改后需重启。
     """
     try:
         from hermes_cli.config import load_config_readonly
@@ -4224,7 +4254,9 @@ def _hub_settings() -> Dict[str, Any]:
 
         entry = _plugin_settings_entry(load_config_readonly() or {}, "onebot-platform")
         settings = (entry or {}).get("settings")
-        return settings if isinstance(settings, dict) else {}
+        if not isinstance(settings, dict):
+            return {}
+        return {k: v for k, v in settings.items() if v is not None}
     except Exception as e:  # noqa: BLE001 - hub 未启用/配置不可读时不影响加载
         logger.debug("[onebot] hub settings unavailable: %s", e)
         return {}
