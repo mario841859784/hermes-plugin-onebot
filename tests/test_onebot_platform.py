@@ -3831,7 +3831,7 @@ def test_local_command_id_and_ver(monkeypatch) -> None:
         for p in ws.sent
         if p["action"] == "send_msg"
     ]
-    assert any("onebot-plugin v1.14.5" in t for t in texts)
+    assert any("onebot-plugin v1.14.6" in t for t in texts)
 
 
 def test_local_command_mode_instant_disables_loop_merge(monkeypatch) -> None:
@@ -6897,3 +6897,410 @@ def test_pending_mentions_lock_keeps_cross_thread_access_serial() -> None:
         popped.append(mid)
 
     assert sorted(popped) == sorted(range(total))
+
+
+# ---------------------------------------------------------------------------
+# Long-reply merged forward mode (v1.14.6)
+# ---------------------------------------------------------------------------
+
+
+def test_long_reply_default_mode_image_uses_t2i(monkeypatch) -> None:
+    """默认 long_reply_mode=image：超阈值仍走 t2i 图片卡片，不走合并转发。"""
+    from onebot_platform import adapter as adapter_mod
+
+    rendered: list[str] = []
+
+    def fake_render(text: str, title=None) -> bytes:
+        rendered.append(text)
+        return b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", fake_render)
+    adapter = _make_adapter(text_image_threshold=20)
+    assert adapter._long_reply_mode == "image"
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    result = asyncio.run(adapter.send("private:123456", "超阈值默认走卡片" * 5))
+    assert result.success
+    assert len(rendered) == 1
+    assert [p["action"] for p in ws.sent] == ["send_msg"]
+    assert ws.sent[0]["params"]["message"][0]["type"] == "image"
+    assert ws.sent[0]["params"]["message"][0]["data"]["file"].startswith("base64://")
+
+
+def test_long_reply_forward_private_strips_markdown_and_skips_t2i(monkeypatch) -> None:
+    """mode=forward + 私聊：调用 send_private_forward_msg、不渲染 t2i、节点已 strip Markdown。"""
+    from onebot_platform import adapter as adapter_mod
+
+    def must_not_render(text: str, title=None) -> bytes:
+        raise AssertionError("render_text_image must not be called in forward mode")
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", must_not_render)
+    adapter = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    adapter._self_id = "999999"
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    body = (
+        "**第一段标题**\n\n"
+        "包含 `inline_code` 与 [示例链接](https://example.com) 的正文内容，超过阈值。"
+    )
+    result = asyncio.run(adapter.send("private:123456", body))
+    assert result.success
+    assert result.message_id == "1"
+    assert [p["action"] for p in ws.sent] == ["send_private_forward_msg"]
+
+    params = ws.sent[0]["params"]
+    assert params["user_id"] == 123456
+    assert "group_id" not in params
+    nodes = params["messages"]
+    assert len(nodes) == 2
+    for node in nodes:
+        assert node["type"] == "node"
+        assert node["data"]["uin"] == "999999"
+        assert node["data"]["name"] == "Hermes"
+        assert len(node["data"]["content"]) == 1
+        assert node["data"]["content"][0]["type"] == "text"
+    node_texts = [n["data"]["content"][0]["data"]["text"] for n in nodes]
+    assert node_texts[0] == "第一段标题"
+    assert "**" not in node_texts[0]
+    assert "`" not in node_texts[1]
+    assert "inline_code" in node_texts[1]
+    assert "示例链接（https://example.com）" in node_texts[1]
+
+    # 刚过默认阈值 150 字（151 字单段）：单节点也能正常发送
+    ws.sent.clear()
+    adapter_default_thr = _make_adapter(long_reply_mode="forward")
+    adapter_default_thr._self_id = "999999"
+    ws2 = _FakeWS(adapter_default_thr)
+    adapter_default_thr._ws = ws2
+    just_over = "甲" * 151
+    res2 = asyncio.run(adapter_default_thr.send("private:123456", just_over))
+    assert res2.success
+    assert [p["action"] for p in ws2.sent] == ["send_private_forward_msg"]
+    nodes2 = ws2.sent[0]["params"]["messages"]
+    assert len(nodes2) == 1
+    assert nodes2[0]["data"]["content"][0]["data"]["text"] == just_over
+
+    # 响应无 message_id 时返回 SendResult(success=True, message_id=None)
+    adapter_nomid = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    adapter_nomid._ws = object()
+
+    async def fake_nomid(action, params, timeout=30.0):
+        assert action == "send_private_forward_msg"
+        return {}
+
+    monkeypatch.setattr(adapter_nomid, "_call_action", fake_nomid)
+    res_nomid = asyncio.run(adapter_nomid.send("private:123456", "响应无消息编号的超长回复" * 3))
+    assert res_nomid.success and res_nomid.message_id is None
+
+
+def test_long_reply_forward_group_uses_send_forward_msg(monkeypatch) -> None:
+    """mode=forward + 群聊：调用 send_forward_msg 且带 group_id，uin 按 self_id > bot_qq > '0' 回退。"""
+    from onebot_platform import adapter as adapter_mod
+
+    monkeypatch.setattr(
+        adapter_mod,
+        "render_text_image",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not render t2i")),
+    )
+    adapter = _make_adapter(
+        text_image_threshold=20, long_reply_mode="forward", bot_qq="777888"
+    )
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    result = asyncio.run(adapter.send("group:888888", "群聊超阈值合并转发正文内容" * 3))
+    assert result.success
+    assert [p["action"] for p in ws.sent] == ["send_forward_msg"]
+    params = ws.sent[0]["params"]
+    assert params["group_id"] == 888888
+    assert "user_id" not in params
+    assert params["messages"][0]["data"]["uin"] == "777888"
+
+    # _self_id 和 _bot_qq 都空时回退 "0"
+    adapter_anon = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws_anon = _FakeWS(adapter_anon)
+    adapter_anon._ws = ws_anon
+    res_anon = asyncio.run(adapter_anon.send("group:888888", "匿名测试超阈值内容" * 4))
+    assert res_anon.success
+    assert ws_anon.sent[0]["params"]["messages"][0]["data"]["uin"] == "0"
+
+
+def test_long_reply_forward_splits_paragraphs_and_overlong_blocks_without_loss(
+    monkeypatch,
+) -> None:
+    """超长文本按自然段拆成多 node，超长单段/单行按换行或硬边界切分，拼接后不丢内容。"""
+    from onebot_platform import adapter as adapter_mod
+
+    monkeypatch.setattr(
+        adapter_mod,
+        "render_text_image",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not render t2i")),
+    )
+    adapter = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    # 1) 多自然段 + 超 2000 字多行段 + 超 4500 字无换行单行
+    p1 = "第一段简要说明。"
+    long_lines = [f"第{i:03d}行：" + ("数据" * 20) for i in range(60)]  # > 2700 chars
+    p2 = "\n".join(long_lines)
+    p3 = "超长单行" * 1150  # 4600 chars, no newlines
+    p4 = "尾段总结。"
+    full_text = f"{p1}\n\n{p2}\n\n{p3}\n\n{p4}"
+
+    result = asyncio.run(adapter.send("group:666666", full_text))
+    assert result.success
+    assert [p["action"] for p in ws.sent] == ["send_forward_msg"]
+    texts = [
+        n["data"]["content"][0]["data"]["text"]
+        for n in ws.sent[0]["params"]["messages"]
+    ]
+    assert len(texts) >= 6
+    assert all(0 < len(t) <= adapter_mod.LONG_REPLY_FORWARD_NODE_MAX_CHARS for t in texts)
+    assert texts[0] == p1
+    assert texts[-1] == p4
+    # 验证多行段所有行都在且顺序一致
+    joined_all = "\n".join(texts)
+    for line in long_lines:
+        assert line in joined_all
+    # 验证超长单行无丢失（直接拼接恢复）
+    p3_chunks = [t for t in texts if t.startswith("超长单行") or "超长单行" in t]
+    assert "".join(p3_chunks) == p3
+
+
+def test_long_reply_forward_respects_threshold_and_zero_disable(monkeypatch) -> None:
+    """长度 ≤ 阈值或 text_image_threshold=0 时不触发 forward，走普通单条文本。"""
+    adapter = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    exact_boundary = "字" * 20
+    res1 = asyncio.run(adapter.send("private:1", exact_boundary))
+    assert res1.success
+    assert [p["action"] for p in ws.sent] == ["send_msg"]
+    assert ws.sent[0]["params"]["message"] == [
+        {"type": "text", "data": {"text": exact_boundary}}
+    ]
+
+    # threshold=0 关闭长回复分档（即便 long_reply_mode=forward）
+    adapter_off = _make_adapter(text_image_threshold=0, long_reply_mode="forward")
+    ws_off = _FakeWS(adapter_off)
+    adapter_off._ws = ws_off
+    long_text = "关闭分档时的超长正文" * 30
+    res2 = asyncio.run(adapter_off.send("group:2", long_text))
+    assert res2.success
+    assert [p["action"] for p in ws_off.sent] == ["send_msg"]
+    assert ws_off.sent[0]["params"]["message"] == [
+        {"type": "text", "data": {"text": long_text}}
+    ]
+
+
+def test_long_reply_forward_failure_falls_back_without_duplicate(monkeypatch) -> None:
+    """forward 失败时依次回退 t2i → 普通单条纯文本，且绝不重复发送两次正文。"""
+    from onebot_platform import adapter as adapter_mod
+
+    # 场景 A：forward 抛异常，t2i 渲染成功 → 仅发一次 t2i 图片，不发纯文本
+    monkeypatch.setattr(
+        adapter_mod,
+        "render_text_image",
+        lambda text, title=None: b"\x89PNG\r\n\x1a\n" + b"0" * 64,
+    )
+    adapter_a = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    adapter_a._ws = object()
+    calls_a: list[tuple[str, dict]] = []
+
+    async def fake_call_a(action, params, timeout=30.0):
+        calls_a.append((action, params))
+        if action == "send_private_forward_msg":
+            raise RuntimeError("forward rejected by bridge")
+        return {"message_id": 101}
+
+    monkeypatch.setattr(adapter_a, "_call_action", fake_call_a)
+    res_a = asyncio.run(adapter_a.send("private:1", "超阈值合并转发失败回退卡片" * 3))
+    assert res_a.success
+    assert res_a.message_id == "101"
+    assert [a for a, _ in calls_a] == ["send_private_forward_msg", "send_msg"]
+    assert calls_a[1][1]["message"][0]["type"] == "image"
+
+    # 场景 B：forward 抛异常且 t2i 也失败 → 仅发一次普通单条纯文本
+    def boom_render(text, title=None):
+        raise RuntimeError("font missing")
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", boom_render)
+    adapter_b = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    adapter_b._ws = object()
+    calls_b: list[tuple[str, dict]] = []
+
+    async def fake_call_b(action, params, timeout=30.0):
+        calls_b.append((action, params))
+        if action == "send_forward_msg":
+            raise RuntimeError("group forward failed")
+        return {"message_id": 202}
+
+    monkeypatch.setattr(adapter_b, "_call_action", fake_call_b)
+    body_b = "**加粗**的超阈值正文内容" * 3
+    res_b = asyncio.run(adapter_b.send("group:888", body_b))
+    assert res_b.success
+    assert res_b.message_id == "202"
+    assert [a for a, _ in calls_b] == ["send_forward_msg", "send_msg"]
+    assert calls_b[1][1]["message"] == [
+        {"type": "text", "data": {"text": "加粗的超阈值正文内容" * 3}}
+    ]
+
+
+def test_long_reply_forward_with_media_sends_attachments_separately(
+    monkeypatch, tmp_path
+) -> None:
+    """带媒体附件：forward 节点只发文本，成功后另发一条 send_msg 带图片；媒体失败时不重发正文。"""
+    from onebot_platform import adapter as adapter_mod
+
+    monkeypatch.setattr(
+        adapter_mod,
+        "render_text_image",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not render t2i")),
+    )
+    img_path = tmp_path / "chart.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 32)
+
+    adapter = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    res = asyncio.run(
+        adapter.send(
+            "private:123",
+            "第一段说明内容。\n\n第二段带图分析，总长度超过阈值。",
+            metadata={"media_files": [(str(img_path), False)]},
+        )
+    )
+    assert res.success
+    assert [p["action"] for p in ws.sent] == ["send_private_forward_msg", "send_msg"]
+    # forward 节点只含 text，不含 image
+    for node in ws.sent[0]["params"]["messages"]:
+        assert all(seg["type"] == "text" for seg in node["data"]["content"])
+    # 紧跟的一条 send_msg 只含图片 segment
+    media_segs = ws.sent[1]["params"]["message"]
+    assert len(media_segs) == 1
+    assert media_segs[0]["type"] == "image"
+    assert media_segs[0]["data"]["file"].startswith("base64://")
+
+    # 媒体 send_msg 失败时：正文已通过合并转发送达，必须仍返回成功（retryable 会触发
+    # 网关整条重发 / 纯文本回退，导致重复），不重发正文也不报失败。
+    adapter2 = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    adapter2._ws = object()
+    calls2: list[str] = []
+
+    async def fake_call2(action, params, timeout=30.0):
+        calls2.append(action)
+        if action == "send_msg":
+            raise RuntimeError("image upload failed")
+        return {"message_id": 55}
+
+    monkeypatch.setattr(adapter2, "_call_action", fake_call2)
+    res2 = asyncio.run(
+        adapter2.send(
+            "private:123",
+            "带媒体且图片发送失败时的超长正文内容" * 2,
+            metadata={"media_files": [(str(img_path), False)]},
+        )
+    )
+    assert res2.success
+    assert res2.message_id == "55"
+    assert calls2 == ["send_private_forward_msg", "send_msg"]
+
+
+def test_long_reply_forward_final_clears_reaction_and_recalls_loop_buffer(
+    monkeypatch,
+) -> None:
+    """is_final 时 forward 出口与 t2i 同语义：撤回 loop buffer 原 interim 并清掉 @ 回执表情。"""
+    from onebot_platform import adapter as adapter_mod
+
+    def boom_render(text, title=None):
+        raise RuntimeError("summary card disabled to force merge-forward")
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", boom_render)
+    adapter = _make_adapter(
+        reaction_on_mention=True,
+        reaction_emoji=289,
+        text_image_threshold=20,
+        long_reply_mode="forward",
+    )
+    adapter._self_id = "999999"
+    ws = _FakeWS(adapter)
+    adapter._ws = ws
+
+    async def run():
+        await adapter._react_to_mention("group:888", 42)
+        await adapter.send("group:888", "中间进度一", metadata={"interim": True})
+        await adapter.send("group:888", "中间进度二", metadata={"interim": True})
+        assert len(adapter._loop_buffer.get("group:888", [])) == 2
+
+        result = await asyncio.wait_for(
+            adapter.send(
+                "group:888",
+                "第一段最终长回复内容。\n\n第二段最终长回复内容，超过阈值走合并转发。",
+                metadata={"notify": True},
+            ),
+            timeout=2.0,
+        )
+        assert result.success
+        if adapter._reaction_clear_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(adapter._reaction_clear_tasks)), timeout=2.0
+            )
+        actions = [p["action"] for p in ws.sent]
+        # 1) 贴 @ 回执 2) 两条 interim 3) loop buffer 合并转发 4) 最终长回复合并转发
+        # 5) 撤回两条 interim 6) 撤回 @ 回执表情
+        assert actions.count("send_forward_msg") == 2
+        assert actions.count("delete_msg") == 2
+        assert actions[-1] == "set_msg_emoji_like"
+        assert ws.sent[-1]["params"] == {
+            "message_id": 42,
+            "emoji_id": "289",
+            "set": False,
+        }
+        assert adapter._active_reactions == {}
+        assert adapter._loop_buffer.get("group:888") is None
+
+    asyncio.run(run())
+
+
+def test_long_reply_mode_hub_settings_override_and_schema(
+    monkeypatch, tmp_path, _dashboard_client
+) -> None:
+    """配置读取优先级 hub settings > extra > default；非法值回退 image；config_schema 声明完整。"""
+    from hermes_cli import config as config_mod
+
+    # 1) hub settings 覆盖 extra
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        config_mod,
+        "load_config_readonly",
+        lambda: {
+            "plugins": {
+                "entries": {
+                    "onebot-platform": {"settings": {"long_reply_mode": "forward"}}
+                }
+            }
+        },
+    )
+    adapter_hub = _make_adapter(long_reply_mode="image")
+    assert adapter_hub._long_reply_mode == "forward"
+
+    # 2) 无 hub 覆盖时读 extra；非法值回退默认 image
+    monkeypatch.setattr(config_mod, "load_config_readonly", lambda: {})
+    assert _make_adapter(long_reply_mode="forward")._long_reply_mode == "forward"
+    assert _make_adapter(long_reply_mode="FORWARD")._long_reply_mode == "forward"
+    assert _make_adapter(long_reply_mode="invalid_mode")._long_reply_mode == "image"
+    assert _make_adapter()._long_reply_mode == "image"
+
+    # 3) dashboard /config schema 默认值与枚举校验
+    client, _, _ = _dashboard_client
+    cfg = client.get("/config").json()["config"]
+    assert cfg["long_reply_mode"] == "image"
+    ok = client.put("/config", json={"values": {"long_reply_mode": "forward"}})
+    assert ok.status_code == 200
+    bad = client.put("/config", json={"values": {"long_reply_mode": "bogus"}})
+    assert bad.status_code == 400 and "long_reply_mode" in bad.json()["detail"]
