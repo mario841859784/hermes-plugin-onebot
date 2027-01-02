@@ -457,6 +457,14 @@ def _split_chat_id(chat_id: str) -> Tuple[str, str]:
     return _load_onebot_utils()._split_chat_id(chat_id)
 
 
+class OneBotDeliveryUncertain(RuntimeError):
+    """OneBot action 已写入 WebSocket 但回执结果未知（如写后断连或等待异常）。
+
+    与明确未发出（ws 未连接、send_str 写入前报错）或协议明确拒收（status != ok）
+    区分开：调用方捕获此异常时不得回退或重试，避免重复投递正文。
+    """
+
+
 class OneBotAdapter(BasePlatformAdapter):
     """QQ via OneBot 11 (NapCat etc.)."""
 
@@ -3111,6 +3119,11 @@ class OneBotAdapter(BasePlatformAdapter):
     # Outbound
     # ------------------------------------------------------------------
 
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """raw_response['permanent'] 为真时终止网关 _send_with_retry 重试与纯文本回退。"""
+        raw = getattr(result, "raw_response", None)
+        return isinstance(raw, dict) and bool(raw.get("permanent"))
+
     async def send(
         self,
         chat_id: str,
@@ -3258,32 +3271,44 @@ class OneBotAdapter(BasePlatformAdapter):
                         fwd_data: Any = None
                         try:
                             fwd_data = await self._call_action(
-                                fwd_action, fwd_params, timeout=30.0
+                                fwd_action, fwd_params, timeout=ACTION_TIMEOUT
                             )
                             fwd_ok = True
                         except asyncio.CancelledError:
                             raise
-                        except TimeoutError as e:
-                            # 30s 超时属于投递不确定窗口（慢桥可能稍后送达）：
-                            # 不回退 t2i/纯文本、不发媒体，返回带 "timed out" 且
-                            # retryable=False 的失败，宿主 _send_with_retry 会识别
-                            # 超时并不重试、不走纯文本回退，避免重复发正文。
+                        except (TimeoutError, OneBotDeliveryUncertain) as e:
+                            # 总超时或写完 WS 后回执等待异常均属于投递不确定窗口
+                            # （协议端可能已送达）：不回退 t2i/纯文本、不发媒体，返回
+                            # retryable=False + permanent=True，由宿主 _send_with_retry
+                            # （_send_retry_is_final / _is_timeout_error）与 delivery
+                            # ledger 放弃重试、纯文本回退与后续重投，避免重复发正文。
+                            is_timeout = isinstance(e, TimeoutError)
                             logger.warning(
-                                "[onebot] long-reply %s timed out for %s (%s) — "
+                                "[onebot] long-reply %s %s for %s (%s) — "
                                 "not falling back to avoid duplicate delivery",
                                 fwd_action,
+                                "timed out" if is_timeout else "delivery uncertain",
                                 chat_id,
-                                e or "timed out",
+                                e
+                                or (
+                                    "timed out"
+                                    if is_timeout
+                                    else "receipt unavailable after write"
+                                ),
+                            )
+                            err_msg = (
+                                f"OneBot {fwd_action} timed out after {ACTION_TIMEOUT:g}s "
+                                "(delivery uncertain)"
+                                if is_timeout
+                                else (
+                                    f"OneBot {fwd_action} delivery uncertain after write "
+                                    "(receipt unavailable)"
+                                )
                             )
                             return SendResult(
                                 success=False,
-                                error=(
-                                    f"OneBot {fwd_action} timed out after 30s "
-                                    "(delivery uncertain)"
-                                ),
+                                error=err_msg,
                                 retryable=False,
-                                # 让 gateway 的 delivery ledger 放弃本条重投：
-                                # 超时可能已送达，后续自动重投会重复发正文。
                                 raw_response={"permanent": True},
                             )
                         except Exception as e:
@@ -3574,18 +3599,63 @@ class OneBotAdapter(BasePlatformAdapter):
             logger.debug("[onebot] media read failed: %s", e)
             return None
 
-    async def _call_action(self, action: str, params: Dict[str, Any], timeout: float = ACTION_TIMEOUT) -> Dict[str, Any]:
+    async def _call_action(
+        self,
+        action: str,
+        params: Dict[str, Any],
+        timeout: Optional[float] = ACTION_TIMEOUT,
+    ) -> Dict[str, Any]:
         ws = self._ws
         if ws is None:
             raise ConnectionError("OneBot WebSocket not connected")
+        if timeout is not None and not (timeout > 0):
+            raise TimeoutError(
+                f"OneBot action {action} timed out (non-positive timeout={timeout})"
+            )
         echo = str(uuid.uuid4())
-        fut: "asyncio.Future[Dict[str, Any]]" = asyncio.get_running_loop().create_future()
+        payload = json.dumps({"action": action, "params": params, "echo": echo})
+        fut: "asyncio.Future[Dict[str, Any]]" = (
+            asyncio.get_running_loop().create_future()
+        )
         self._pending_actions[echo] = fut
+        write_done = False
         try:
-            await ws.send_str(json.dumps({"action": action, "params": params, "echo": echo}))
-            resp = await asyncio.wait_for(fut, timeout)
+            # 单一总截止时间同时覆盖 send_str 写入与回执等待，防止背压/卡死写突破超时。
+            async with asyncio.timeout(timeout):
+                await ws.send_str(payload)
+                write_done = True
+                resp = await fut
+        except TimeoutError as exc:
+            timeout_desc = f" after {timeout:g}s" if timeout is not None else ""
+            raise TimeoutError(
+                f"OneBot action {action} timed out{timeout_desc}"
+            ) from exc
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            # 外部取消当前任务时保持标准 CancelledError 传播；
+            # 若仅回执 future 在写入后被取消，则属于写后结果未知。
+            if write_done and fut.cancelled() and (
+                task is None or task.cancelling() == 0
+            ):
+                raise OneBotDeliveryUncertain(
+                    f"OneBot action {action} receipt wait cancelled after write"
+                ) from exc
+            raise
+        except Exception as exc:
+            if isinstance(exc, OneBotDeliveryUncertain):
+                raise
+            if write_done:
+                raise OneBotDeliveryUncertain(
+                    f"OneBot action {action} delivery uncertain after write: {exc}"
+                ) from exc
+            raise
         finally:
             self._pending_actions.pop(echo, None)
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                # 若并发断连在写入失败/超时前已写入异常，消费掉以避免 asyncio 未检索告警。
+                fut.exception()
         if resp.get("status") != "ok":
             raise RuntimeError(
                 f"OneBot action {action} failed: {resp.get('wording') or resp.get('retcode')}"

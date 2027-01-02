@@ -7643,3 +7643,407 @@ def test_long_reply_mode_hub_settings_override_and_schema(
     assert ok.status_code == 200
     bad = client.put("/config", json={"values": {"long_reply_mode": "bogus"}})
     assert bad.status_code == 400 and "long_reply_mode" in bad.json()["detail"]
+
+
+def test_long_reply_forward_write_ok_then_disconnect_uncertain_no_fallback(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    """回归 Defect 1：send_str 已成功写入但回执前断连 → 投递不确定，不回退、不发媒体、不重试。"""
+    from onebot_platform import adapter as adapter_mod
+
+    def must_not_render(text: str, title=None) -> bytes:
+        raise AssertionError("render_text_image must not be called on uncertain delivery")
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", must_not_render)
+    img_path = tmp_path / "uncertain_attach.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"5" * 32)
+
+    class _CloseAfterWriteWS:
+        def __init__(self, adapter: OneBotAdapter, *, via_disconnect: bool) -> None:
+            self.adapter = adapter
+            self.via_disconnect = via_disconnect
+            self.sent: list[dict] = []
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            self.sent.append(data)
+            echo = data["echo"]
+            if self.via_disconnect:
+                # 走真实 disconnect() 路径：关闭 WS 并对所有 pending future 置 ConnectionError
+                asyncio.create_task(self.adapter.disconnect())
+            else:
+                # 模拟 _forward_read_loop finally 写入含可重试关键词的 ConnectionError
+                fut = self.adapter._pending_actions.get(echo)
+                if fut is not None and not fut.done():
+                    fut.set_exception(
+                        ConnectionError("ConnectionResetError: broken pipe on network")
+                    )
+
+    # 1) 真实 _call_action + 写后 disconnect()：走 send()，确认不回退 t2i/纯文本、不发媒体
+    adapter = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws = _CloseAfterWriteWS(adapter, via_disconnect=True)
+    adapter._ws = ws
+
+    with caplog.at_level(logging.WARNING):
+        res = asyncio.run(
+            adapter.send(
+                "group:888",
+                "群聊写完合并转发后断连不回退验证" * 3,
+                metadata={"media_files": [(str(img_path), False)]},
+            )
+        )
+
+    assert res.success is False
+    assert res.retryable is False
+    assert isinstance(res.raw_response, dict)
+    assert res.raw_response.get("permanent") is True
+    assert adapter._send_retry_is_final(res) is True
+    assert adapter._is_retryable_error(res.error) is False
+    assert adapter._is_rate_limited_error(res.error) is False
+    assert [p["action"] for p in ws.sent] == ["send_forward_msg"]
+    assert ws.closed is True
+    assert adapter._pending_actions == {}
+    warn_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("send_forward_msg" in m and "group:888" in m for m in warn_msgs)
+
+    # 2) 真实 _call_action + 经宿主 _send_with_retry()：错误文案不命中可重试正则，
+    #    且 _send_retry_is_final=True 阻止内联重试与 _send_plain_fallback。
+    adapter2 = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws2 = _CloseAfterWriteWS(adapter2, via_disconnect=False)
+    adapter2._ws = ws2
+
+    res2 = asyncio.run(
+        adapter2._send_with_retry(
+            "private:123",
+            "私聊写完合并转发后连接重置宿主不重试不回退验证" * 3,
+        )
+    )
+    assert res2.success is False
+    assert res2.retryable is False
+    assert res2.raw_response == {"permanent": True}
+    assert adapter2._send_retry_is_final(res2) is True
+    assert adapter2._is_retryable_error(res2.error) is False
+    assert adapter2._is_rate_limited_error(res2.error) is False
+    assert [p["action"] for p in ws2.sent] == ["send_private_forward_msg"]
+    assert adapter2._pending_actions == {}
+
+    # 3) _send_retry_is_final 仅对 permanent 为真的结果返回 True，不影响普通失败
+    assert adapter2._send_retry_is_final(SendResult(success=False, error="plain")) is False
+    assert (
+        adapter2._send_retry_is_final(
+            SendResult(success=False, error="plain", raw_response={"permanent": False})
+        )
+        is False
+    )
+    assert (
+        adapter2._send_retry_is_final(
+            SendResult(success=False, error="plain", raw_response={"permanent": True})
+        )
+        is True
+    )
+
+
+def test_call_action_and_long_reply_send_str_hangs_respects_total_deadline(
+    monkeypatch, tmp_path
+) -> None:
+    """回归 Defect 2：总超时同时覆盖 send_str 写入与回执等待，卡死写及时中止且不泄漏/不回退。"""
+    from onebot_platform import adapter as adapter_mod
+
+    class _HangingWriteWS:
+        def __init__(self, adapter: OneBotAdapter) -> None:
+            self.adapter = adapter
+            self.attempts: list[str] = []
+            self.captured_futures: list[asyncio.Future] = []
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            self.attempts.append(data["action"])
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None:
+                self.captured_futures.append(fut)
+            await asyncio.Event().wait()
+
+    # 1) 直接调 _call_action：send_str 永不返回时受 timeout=0.1s 约束并清理 _pending_actions/future
+    adapter = _make_adapter()
+    ws = _HangingWriteWS(adapter)
+    adapter._ws = ws
+
+    async def run_direct_hang():
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError) as exc_info:
+            await adapter._call_action(
+                "send_forward_msg", {"group_id": 888, "messages": []}, timeout=0.1
+            )
+        elapsed = time.monotonic() - t0
+        return exc_info.value, elapsed
+
+    err, elapsed = asyncio.run(run_direct_hang())
+    assert elapsed < 1.0
+    assert "timed out" in str(err).lower()
+    assert ws.attempts == ["send_forward_msg"]
+    assert adapter._pending_actions == {}
+    assert len(ws.captured_futures) == 1
+    assert ws.captured_futures[0].cancelled()
+
+    # 2) 单一总截止时间共享给写入 + 等回执（慢写 0.08s + 永不回执，在 0.12s 总预算内超时）
+    class _SlowWriteNoReceiptWS:
+        def __init__(self, adapter: OneBotAdapter) -> None:
+            self.adapter = adapter
+            self.captured_futures: list[asyncio.Future] = []
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None:
+                self.captured_futures.append(fut)
+            await asyncio.sleep(0.08)
+
+    adapter_slow = _make_adapter()
+    ws_slow = _SlowWriteNoReceiptWS(adapter_slow)
+    adapter_slow._ws = ws_slow
+
+    async def run_shared_deadline():
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await adapter_slow._call_action(
+                "send_forward_msg", {"group_id": 888, "messages": []}, timeout=0.12
+            )
+        return time.monotonic() - t0
+
+    elapsed_shared = asyncio.run(run_shared_deadline())
+    assert elapsed_shared < 0.5
+    assert adapter_slow._pending_actions == {}
+    assert len(ws_slow.captured_futures) == 1
+    assert ws_slow.captured_futures[0].cancelled()
+
+    # 3) 经真实 send() / _send_with_retry() 路径（不 mock _call_action）：
+    #    写入超时同样按投递不确定处理，不回退 t2i/纯文本、不发媒体、不重试。
+    def must_not_render(text: str, title=None) -> bytes:
+        raise AssertionError("render_text_image must not be called when send_str times out")
+
+    monkeypatch.setattr(adapter_mod, "render_text_image", must_not_render)
+    monkeypatch.setattr(adapter_mod, "ACTION_TIMEOUT", 0.1)
+    img_path = tmp_path / "hang_attach.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"6" * 32)
+
+    adapter_fwd = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+    ws_fwd = _HangingWriteWS(adapter_fwd)
+    adapter_fwd._ws = ws_fwd
+
+    async def run_send_hang():
+        t0 = time.monotonic()
+        res = await adapter_fwd._send_with_retry(
+            "group:888",
+            "长回复合并转发卡死写入时受总超时控制且不回退" * 3,
+            metadata={"media_files": [(str(img_path), False)]},
+        )
+        return res, time.monotonic() - t0
+
+    res_fwd, elapsed_fwd = asyncio.run(run_send_hang())
+    assert elapsed_fwd < 1.0
+    assert res_fwd.success is False
+    assert res_fwd.retryable is False
+    assert res_fwd.raw_response == {"permanent": True}
+    assert "timed out" in (res_fwd.error or "").lower()
+    assert adapter_fwd._is_timeout_error(res_fwd.error) is True
+    assert adapter_fwd._is_retryable_error(res_fwd.error) is False
+    assert adapter_fwd._send_retry_is_final(res_fwd) is True
+    assert ws_fwd.attempts == ["send_forward_msg"]
+    assert adapter_fwd._pending_actions == {}
+    assert len(ws_fwd.captured_futures) == 1
+    assert ws_fwd.captured_futures[0].cancelled()
+
+
+def test_call_action_phase_classification_and_fallback_semantics(monkeypatch) -> None:
+    """直接校验 _call_action 三阶段分类、清理语义以及明确未发/协议拒收允许回退。"""
+    from onebot_platform import adapter as adapter_mod
+
+    OneBotDeliveryUncertain = adapter_mod.OneBotDeliveryUncertain
+
+    # 1) ws is None → 明确未发 ConnectionError
+    adapter_none = _make_adapter()
+    adapter_none._ws = None
+    with pytest.raises(ConnectionError) as exc_none:
+        asyncio.run(adapter_none._call_action("send_msg", {}))
+    assert not isinstance(exc_none.value, OneBotDeliveryUncertain)
+    assert adapter_none._pending_actions == {}
+
+    # 2) send_str 写入前抛错 → 原样透传普通异常（非 OneBotDeliveryUncertain）并清理 future
+    class _FailBeforeWriteWS:
+        def __init__(self, adapter: OneBotAdapter) -> None:
+            self.adapter = adapter
+            self.captured_futures: list[asyncio.Future] = []
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None:
+                self.captured_futures.append(fut)
+            raise OSError("transport write failed before send")
+
+    adapter_fail = _make_adapter()
+    ws_fail = _FailBeforeWriteWS(adapter_fail)
+    adapter_fail._ws = ws_fail
+    with pytest.raises(OSError, match="transport write failed before send") as exc_write:
+        asyncio.run(adapter_fail._call_action("send_forward_msg", {}))
+    assert not isinstance(exc_write.value, OneBotDeliveryUncertain)
+    assert adapter_fail._pending_actions == {}
+    assert len(ws_fail.captured_futures) == 1
+    assert ws_fail.captured_futures[0].cancelled()
+
+    # 3) OneBot 明确拒收（status != ok）→ 普通 RuntimeError（非 OneBotDeliveryUncertain）
+    class _RejectWS:
+        def __init__(self, adapter: OneBotAdapter) -> None:
+            self.adapter = adapter
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None and not fut.done():
+                fut.set_result(
+                    {
+                        "status": "failed",
+                        "retcode": 1200,
+                        "wording": "forward unsupported",
+                        "echo": data["echo"],
+                    }
+                )
+
+    adapter_rej = _make_adapter()
+    adapter_rej._ws = _RejectWS(adapter_rej)
+    with pytest.raises(RuntimeError, match="forward unsupported") as exc_rej:
+        asyncio.run(adapter_rej._call_action("send_forward_msg", {}))
+    assert not isinstance(exc_rej.value, OneBotDeliveryUncertain)
+    assert adapter_rej._pending_actions == {}
+
+    # 4) 写完后 pending future 收到 ConnectionError → OneBotDeliveryUncertain
+    class _PostWriteErrorWS:
+        def __init__(self, adapter: OneBotAdapter, *, cancel_future: bool = False) -> None:
+            self.adapter = adapter
+            self.cancel_future = cancel_future
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None and not fut.done():
+                if self.cancel_future:
+                    fut.cancel()
+                else:
+                    fut.set_exception(ConnectionError("peer closed"))
+
+    adapter_post = _make_adapter()
+    adapter_post._ws = _PostWriteErrorWS(adapter_post)
+    with pytest.raises(OneBotDeliveryUncertain):
+        asyncio.run(adapter_post._call_action("send_forward_msg", {}))
+    assert adapter_post._pending_actions == {}
+
+    # 5) 写完后 pending future 被直接取消（外部任务未被取消）→ OneBotDeliveryUncertain
+    adapter_fcancel = _make_adapter()
+    adapter_fcancel._ws = _PostWriteErrorWS(adapter_fcancel, cancel_future=True)
+    with pytest.raises(OneBotDeliveryUncertain):
+        asyncio.run(adapter_fcancel._call_action("send_forward_msg", {}))
+    assert adapter_fcancel._pending_actions == {}
+
+    # 6) 外部任务取消正在挂起的 _call_action → 透传 CancelledError 并清理 pending future
+    class _CancelCheckWS:
+        def __init__(self, adapter: OneBotAdapter) -> None:
+            self.adapter = adapter
+            self.entered = asyncio.Event()
+            self.captured_futures: list[asyncio.Future] = []
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None:
+                self.captured_futures.append(fut)
+            self.entered.set()
+            await asyncio.Event().wait()
+
+    async def run_external_cancel():
+        adapter_c = _make_adapter()
+        ws_c = _CancelCheckWS(adapter_c)
+        adapter_c._ws = ws_c
+        task = asyncio.create_task(
+            adapter_c._call_action("send_forward_msg", {}, timeout=5.0)
+        )
+        await ws_c.entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert adapter_c._pending_actions == {}
+        assert len(ws_c.captured_futures) == 1
+        assert ws_c.captured_futures[0].cancelled()
+
+    asyncio.run(run_external_cancel())
+
+    # 7) timeout <= 0 立即报 TimeoutError，不触碰 WS 也不留 pending action
+    class _MustNotWriteWS:
+        async def send_str(self, payload: str) -> None:
+            raise AssertionError("send_str must not be called when timeout <= 0")
+
+    adapter_zero = _make_adapter()
+    adapter_zero._ws = _MustNotWriteWS()
+    for bad_timeout in (0, 0.0, -1.0):
+        with pytest.raises(TimeoutError):
+            asyncio.run(
+                adapter_zero._call_action("send_msg", {}, timeout=bad_timeout)
+            )
+        assert adapter_zero._pending_actions == {}
+
+    # 8) 真实 _call_action 经 send()：写入前失败或 OneBot 明确拒收均允许回退纯文本
+    monkeypatch.setattr(
+        adapter_mod,
+        "render_text_image",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("t2i disabled")),
+    )
+
+    class _FallbackAllowedWS:
+        def __init__(self, adapter: OneBotAdapter, *, mode: str) -> None:
+            self.adapter = adapter
+            self.mode = mode
+            self.sent: list[dict] = []
+
+        async def send_str(self, payload: str) -> None:
+            data = json.loads(payload)
+            if data["action"] == "send_forward_msg" and self.mode == "write_error":
+                raise OSError("pre-write socket failure")
+            self.sent.append(data)
+            fut = self.adapter._pending_actions.get(data["echo"])
+            if fut is not None and not fut.done():
+                if data["action"] == "send_forward_msg" and self.mode == "reject":
+                    fut.set_result(
+                        {
+                            "status": "failed",
+                            "retcode": 1200,
+                            "wording": "forward disabled",
+                            "echo": data["echo"],
+                        }
+                    )
+                else:
+                    fut.set_result(
+                        {
+                            "status": "ok",
+                            "retcode": 0,
+                            "echo": data["echo"],
+                            "data": {"message_id": 321},
+                        }
+                    )
+
+    for mode, expected_actions in (
+        ("write_error", ["send_msg"]),
+        ("reject", ["send_forward_msg", "send_msg"]),
+    ):
+        adapter_fb = _make_adapter(text_image_threshold=20, long_reply_mode="forward")
+        ws_fb = _FallbackAllowedWS(adapter_fb, mode=mode)
+        adapter_fb._ws = ws_fb
+        res_fb = asyncio.run(
+            adapter_fb.send("group:888", "写入前失败或明确拒收允许安全回退验证" * 3)
+        )
+        assert res_fb.success is True
+        assert res_fb.message_id == "321"
+        assert [p["action"] for p in ws_fb.sent] == expected_actions
+        assert adapter_fb._pending_actions == {}

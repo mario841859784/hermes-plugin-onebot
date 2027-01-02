@@ -1290,3 +1290,7 @@ Hermes 网关就会把该文件当附件发出去并从正文中删掉该路径�
 - 定向筛选 `pytest test_onebot_platform.py -q -k long_reply`：`32 passed, 272 deselected`。
 - 语法与格式检查：`python3 -m py_compile adapter.py tools.py onebot_utils.py` 与 `git diff --check` 均无报错。
 - 真实协议端（LLBot / NapCat）线上合并转发展示效果与极端大文本协议限制尚未做实网验证。
+
+### 补充修复：投递可靠性审核项（2027-01-02）
+
+针对静态审核指出的两项投递可靠性缺陷：`adapter.py` 新增 `OneBotDeliveryUncertain(RuntimeError)`，在 `_call_action()` 内改用单一 `asyncio.timeout(timeout)` 总截止时间同时覆盖 `ws.send_str()` 写入与回执 `fut` 等待（并对 `timeout <= 0` 提前报错、在 `finally` 统一清理 `_pending_actions` 并取消/回收未完成 future），清晰区分写入前失败/协议明确拒收（允许回退）与写后断连或总超时（投递不确定）；长回复合并转发分支同步捕获 `(TimeoutError, OneBotDeliveryUncertain)` 返回 `retryable=False` 且 `raw_response={"permanent": True}`（错误文案避开可重试关键词），并覆写 `_send_retry_is_final()` 确保宿主 `_send_with_retry` 不重试、不走纯文本回退。`tests/test_onebot_platform.py` 新增 3 组回归测试（覆盖写后断连不回退/不重试、卡死写入总超时约束与三阶段分类语义），全量测试 `306 passed, 1 skipped`（0 failed）。
