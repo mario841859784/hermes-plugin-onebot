@@ -119,7 +119,7 @@ FORWARD_MAX_NODES = 50
 FORWARD_MAX_CHARS = 4000
 FORWARD_TRUNCATED_SUFFIX = "…[合并转发内容已截断]"
 
-PLUGIN_VERSION = "1.14.5"
+PLUGIN_VERSION = "1.14.6"
 
 # ── 入站媒体下载 SSRF 闸（回移 dsh PR #8/#20，2026-11-07）───────────────
 # 入站图片/语音/视频/文件的 URL 来自协议端，仍是不可信输入：私网/回环/
@@ -214,9 +214,69 @@ def _sniff_image_ext(data: bytes) -> str:
 # Max bytes for a downloaded voice clip (silk/amr from QQ).
 AUDIO_MAX_BYTES = 15 * 1024 * 1024
 
-# Content longer than this is rendered as a text image instead of being
-# sent as text (0 / negative disables the image path).
+# Content longer than this triggers the long-reply tier (text-image card or
+# merged forward chat record, controlled by long_reply_mode; 0 / negative
+# disables the tier).
 DEFAULT_TEXT_IMAGE_THRESHOLD = 150
+DEFAULT_LONG_REPLY_MODE = "image"
+_VALID_LONG_REPLY_MODES = frozenset({"image", "forward"})
+LONG_REPLY_FORWARD_NODE_MAX_CHARS = 2000
+
+
+def _split_long_reply_chunks(
+    text: str, max_chars: int = LONG_REPLY_FORWARD_NODE_MAX_CHARS
+) -> List[str]:
+    """将超阈值纯文本按自然段落拆为合并转发节点内容列表（不丢内容、不截断正文）。
+
+    1. 按空行（双换行）拆自然段落；
+    2. 单段超过 max_chars 时按单换行聚合切分；
+    3. 单行仍超过 max_chars 时按硬边界切分。
+    """
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = re.split(r"\n[ \t]*\n+", normalized)
+    limit = max(1, int(max_chars))
+    chunks: List[str] = []
+
+    for raw_para in paragraphs:
+        para = re.sub(r"^(?:[ \t]*\n)+", "", raw_para).rstrip("\n")
+        if not para.strip():
+            continue
+        if len(para) <= limit:
+            chunks.append(para)
+            continue
+        buf: List[str] = []
+        buf_len = 0
+        for line in para.split("\n"):
+            if len(line) > limit:
+                if buf:
+                    joined = "\n".join(buf)
+                    if joined.strip():
+                        chunks.append(joined)
+                    buf = []
+                    buf_len = 0
+                for i in range(0, len(line), limit):
+                    part = line[i : i + limit]
+                    if part.strip():
+                        chunks.append(part)
+                continue
+            added = len(line) if not buf else len(line) + 1
+            if buf and buf_len + added > limit:
+                joined = "\n".join(buf)
+                if joined.strip():
+                    chunks.append(joined)
+                buf = [line]
+                buf_len = len(line)
+            else:
+                buf.append(line)
+                buf_len += added
+        if buf:
+            joined = "\n".join(buf)
+            if joined.strip():
+                chunks.append(joined)
+
+    return chunks
 
 _UTILS_MTIME: float = 0.0
 _utils_lock = threading.Lock()
@@ -397,6 +457,14 @@ def _split_chat_id(chat_id: str) -> Tuple[str, str]:
     return _load_onebot_utils()._split_chat_id(chat_id)
 
 
+class OneBotDeliveryUncertain(RuntimeError):
+    """OneBot action 已写入 WebSocket 但回执结果未知（如写后断连或等待异常）。
+
+    与明确未发出（ws 未连接、send_str 写入前报错）或协议明确拒收（status != ok）
+    区分开：调用方捕获此异常时不得回退或重试，避免重复投递正文。
+    """
+
+
 class OneBotAdapter(BasePlatformAdapter):
     """QQ via OneBot 11 (NapCat etc.)."""
 
@@ -455,6 +523,22 @@ class OneBotAdapter(BasePlatformAdapter):
             )
         except (TypeError, ValueError):
             self._text_image_threshold = DEFAULT_TEXT_IMAGE_THRESHOLD
+        raw_long_reply_mode = extra.get("long_reply_mode", DEFAULT_LONG_REPLY_MODE)
+        long_reply_mode = (
+            str(raw_long_reply_mode).strip().lower()
+            if raw_long_reply_mode is not None
+            else ""
+        )
+        if not long_reply_mode:
+            long_reply_mode = DEFAULT_LONG_REPLY_MODE
+        elif long_reply_mode not in _VALID_LONG_REPLY_MODES:
+            logger.warning(
+                "[onebot] invalid long_reply_mode=%r, falling back to %r",
+                raw_long_reply_mode,
+                DEFAULT_LONG_REPLY_MODE,
+            )
+            long_reply_mode = DEFAULT_LONG_REPLY_MODE
+        self._long_reply_mode = long_reply_mode
         try:
             self._image_max_size = int(extra.get("image_max_size", 1536))
         except (TypeError, ValueError):
@@ -3035,6 +3119,11 @@ class OneBotAdapter(BasePlatformAdapter):
     # Outbound
     # ------------------------------------------------------------------
 
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """raw_response['permanent'] 为真时终止网关 _send_with_retry 重试与纯文本回退。"""
+        raw = getattr(result, "raw_response", None)
+        return isinstance(raw, dict) and bool(raw.get("permanent"))
+
     async def send(
         self,
         chat_id: str,
@@ -3143,57 +3232,178 @@ class OneBotAdapter(BasePlatformAdapter):
             raw_content = _load_onebot_utils().strip_boundary_leakage(raw_content)
             content = _load_onebot_utils().strip_markdown(raw_content)
 
-            # Long content → single text-image message instead of text.
+            # Long content → merged forward chat record (long_reply_mode=forward)
+            # or single text-image message (default long_reply_mode=image).
             # Text-image path receives the RAW markdown so the AstrBot-style
             # renderer can draw bold/headers/tables etc. properly.
             if (
                 self._text_image_threshold > 0
                 and len(raw_content) > self._text_image_threshold
             ):
-                try:
-                    title = None
-                    nick = self._nicknames.get(chat_id, "")
-                    if nick:
-                        title = f"To {nick}"
-                    png_bytes = await asyncio.to_thread(
-                        render_text_image, raw_content, title
-                    )
-                    b64 = base64.b64encode(png_bytes).decode("ascii")
-                    # 回移 dsh outboundImageMaxBytes：PNG 超限不发送，告警后
-                    # 落到整段单条文本回退（与渲染失败同路）。
-                    if len(b64) > self._outbound_image_max_bytes:
-                        logger.warning(
-                            "[onebot] t2i card PNG exceeds outbound_image_max_bytes "
-                            "(%d > %d) — falling back to single text",
-                            len(b64), self._outbound_image_max_bytes,
-                        )
+                try_t2i = True
+                if self._long_reply_mode == "forward":
+                    chunks = _split_long_reply_chunks(content)
+                    if not chunks:
+                        try_t2i = False
                     else:
-                        image_params = dict(params)
-                        image_params["message"] = [
-                            {"type": "image", "data": {"file": f"base64://{b64}"}}
-                        ] + media_segments
-                        data = await self._call_action("send_msg", image_params)
-                        mid = data.get("message_id")
-                        if _buf_sent_flag and mid is not None:
-                            _buf_sent_ids.append((str(mid), raw_content))
-                        # t2i 结果发送完成后撤回原 interim（合并转发已在内容前发出）
-                        if is_final:
-                            await self._recall_loop_buffer(chat_id)
-                            # t2i 卡片同样是最终回复：与主文本 final 出口同语义，
-                            # 撤掉这次 @ 的收据表情（I-1：此前在此提前 return
-                            # 不调度，长回复默认走 t2i 时回执表情会滞留）。
-                            self._schedule_reaction_clear(chat_id)
-                        return SendResult(
-                            success=True, message_id=str(mid) if mid is not None else None
+                        uin = str(self._self_id or self._bot_qq or "0")
+                        nodes = [
+                            {
+                                "type": "node",
+                                "data": {
+                                    "uin": uin,
+                                    "name": "Hermes",
+                                    "content": [
+                                        {"type": "text", "data": {"text": chunk}}
+                                    ],
+                                },
+                            }
+                            for chunk in chunks
+                        ]
+                        fwd_action = (
+                            "send_forward_msg"
+                            if kind == "group"
+                            else "send_private_forward_msg"
                         )
-                except Exception as e:
-                    logger.warning(
-                        "[onebot] text-image render failed (%s) — falling back to single text", e
-                    )
+                        fwd_params = dict(params)
+                        fwd_params["messages"] = nodes
+                        fwd_ok = False
+                        fwd_data: Any = None
+                        try:
+                            fwd_data = await self._call_action(
+                                fwd_action, fwd_params, timeout=ACTION_TIMEOUT
+                            )
+                            fwd_ok = True
+                        except asyncio.CancelledError:
+                            raise
+                        except (TimeoutError, OneBotDeliveryUncertain) as e:
+                            # 总超时或写完 WS 后回执等待异常均属于投递不确定窗口
+                            # （协议端可能已送达）：不回退 t2i/纯文本、不发媒体，返回
+                            # retryable=False + permanent=True，由宿主 _send_with_retry
+                            # （_send_retry_is_final / _is_timeout_error）与 delivery
+                            # ledger 放弃重试、纯文本回退与后续重投，避免重复发正文。
+                            is_timeout = isinstance(e, TimeoutError)
+                            logger.warning(
+                                "[onebot] long-reply %s %s for %s (%s) — "
+                                "not falling back to avoid duplicate delivery",
+                                fwd_action,
+                                "timed out" if is_timeout else "delivery uncertain",
+                                chat_id,
+                                e
+                                or (
+                                    "timed out"
+                                    if is_timeout
+                                    else "receipt unavailable after write"
+                                ),
+                            )
+                            err_msg = (
+                                f"OneBot {fwd_action} timed out after {ACTION_TIMEOUT:g}s "
+                                "(delivery uncertain)"
+                                if is_timeout
+                                else (
+                                    f"OneBot {fwd_action} delivery uncertain after write "
+                                    "(receipt unavailable)"
+                                )
+                            )
+                            return SendResult(
+                                success=False,
+                                error=err_msg,
+                                retryable=False,
+                                raw_response={"permanent": True},
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "[onebot] long-reply %s failed (%s) — "
+                                "falling back to text-image/text",
+                                fwd_action,
+                                e,
+                            )
+                        if fwd_ok:
+                            raw_mid = (
+                                fwd_data.get("message_id")
+                                if isinstance(fwd_data, dict)
+                                else fwd_data
+                            )
+                            mid = (
+                                raw_mid
+                                if isinstance(raw_mid, (int, str))
+                                and not isinstance(raw_mid, bool)
+                                and str(raw_mid).strip()
+                                else None
+                            )
+                            # 长回复合并转发在此提前返回，不进入下方 interim 合并缓冲。
+                            if media_segments:
+                                media_params = dict(params)
+                                media_params["message"] = media_segments
+                                try:
+                                    await self._call_action("send_msg", media_params)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as e:
+                                    # 正文（合并转发）已送达：这里返回失败会被网关
+                                    # 判为可重试/回退纯文本，导致整条转发重复发送。
+                                    # 媒体缺失只记 warning，不影响已送达的返回结果。
+                                    logger.warning(
+                                        "[onebot] long-reply media attachments failed "
+                                        "after forward was delivered "
+                                        "(chat=%s, attachments=%d): %s",
+                                        chat_id,
+                                        len(media_segments),
+                                        e,
+                                    )
+                            if is_final:
+                                await self._recall_loop_buffer(chat_id)
+                                self._schedule_reaction_clear(chat_id)
+                            return SendResult(
+                                success=True,
+                                message_id=str(mid) if mid is not None else None,
+                            )
+                if try_t2i:
+                    try:
+                        title = None
+                        nick = self._nicknames.get(chat_id, "")
+                        if nick:
+                            title = f"To {nick}"
+                        png_bytes = await asyncio.to_thread(
+                            render_text_image, raw_content, title
+                        )
+                        b64 = base64.b64encode(png_bytes).decode("ascii")
+                        # 回移 dsh outboundImageMaxBytes：PNG 超限不发送，告警后
+                        # 落到整段单条文本回退（与渲染失败同路）。
+                        if len(b64) > self._outbound_image_max_bytes:
+                            logger.warning(
+                                "[onebot] t2i card PNG exceeds outbound_image_max_bytes "
+                                "(%d > %d) — falling back to single text",
+                                len(b64), self._outbound_image_max_bytes,
+                            )
+                        else:
+                            image_params = dict(params)
+                            image_params["message"] = [
+                                {"type": "image", "data": {"file": f"base64://{b64}"}}
+                            ] + media_segments
+                            data = await self._call_action("send_msg", image_params)
+                            mid = data.get("message_id")
+                            if _buf_sent_flag and mid is not None:
+                                _buf_sent_ids.append((str(mid), raw_content))
+                            # t2i 结果发送完成后撤回原 interim（合并转发已在内容前发出）
+                            if is_final:
+                                await self._recall_loop_buffer(chat_id)
+                                # t2i 卡片同样是最终回复：与主文本 final 出口同语义，
+                                # 撤掉这次 @ 的收据表情（I-1：此前在此提前 return
+                                # 不调度，长回复默认走 t2i 时回执表情会滞留）。
+                                self._schedule_reaction_clear(chat_id)
+                            return SendResult(
+                                success=True, message_id=str(mid) if mid is not None else None
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            "[onebot] text-image render failed (%s) — falling back to single text", e
+                        )
 
             if not content and not media_segments:
                 if is_final:
                     await self._recall_loop_buffer(chat_id)
+                    self._schedule_reaction_clear(chat_id)
                 return SendResult(success=True, message_id=None)
 
             # 方案 B（dsh b19fa5e 回移，防异常分段）：正文不再按标点分段——
@@ -3389,18 +3599,63 @@ class OneBotAdapter(BasePlatformAdapter):
             logger.debug("[onebot] media read failed: %s", e)
             return None
 
-    async def _call_action(self, action: str, params: Dict[str, Any], timeout: float = ACTION_TIMEOUT) -> Dict[str, Any]:
+    async def _call_action(
+        self,
+        action: str,
+        params: Dict[str, Any],
+        timeout: Optional[float] = ACTION_TIMEOUT,
+    ) -> Dict[str, Any]:
         ws = self._ws
         if ws is None:
             raise ConnectionError("OneBot WebSocket not connected")
+        if timeout is not None and not (timeout > 0):
+            raise TimeoutError(
+                f"OneBot action {action} timed out (non-positive timeout={timeout})"
+            )
         echo = str(uuid.uuid4())
-        fut: "asyncio.Future[Dict[str, Any]]" = asyncio.get_running_loop().create_future()
+        payload = json.dumps({"action": action, "params": params, "echo": echo})
+        fut: "asyncio.Future[Dict[str, Any]]" = (
+            asyncio.get_running_loop().create_future()
+        )
         self._pending_actions[echo] = fut
+        write_done = False
         try:
-            await ws.send_str(json.dumps({"action": action, "params": params, "echo": echo}))
-            resp = await asyncio.wait_for(fut, timeout)
+            # 单一总截止时间同时覆盖 send_str 写入与回执等待，防止背压/卡死写突破超时。
+            async with asyncio.timeout(timeout):
+                await ws.send_str(payload)
+                write_done = True
+                resp = await fut
+        except TimeoutError as exc:
+            timeout_desc = f" after {timeout:g}s" if timeout is not None else ""
+            raise TimeoutError(
+                f"OneBot action {action} timed out{timeout_desc}"
+            ) from exc
+        except asyncio.CancelledError as exc:
+            task = asyncio.current_task()
+            # 外部取消当前任务时保持标准 CancelledError 传播；
+            # 若仅回执 future 在写入后被取消，则属于写后结果未知。
+            if write_done and fut.cancelled() and (
+                task is None or task.cancelling() == 0
+            ):
+                raise OneBotDeliveryUncertain(
+                    f"OneBot action {action} receipt wait cancelled after write"
+                ) from exc
+            raise
+        except Exception as exc:
+            if isinstance(exc, OneBotDeliveryUncertain):
+                raise
+            if write_done:
+                raise OneBotDeliveryUncertain(
+                    f"OneBot action {action} delivery uncertain after write: {exc}"
+                ) from exc
+            raise
         finally:
             self._pending_actions.pop(echo, None)
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                # 若并发断连在写入失败/超时前已写入异常，消费掉以避免 asyncio 未检索告警。
+                fut.exception()
         if resp.get("status") != "ok":
             raise RuntimeError(
                 f"OneBot action {action} failed: {resp.get('wording') or resp.get('retcode')}"
@@ -4059,7 +4314,9 @@ def _hub_settings() -> Dict[str, Any]:
     """Desktop/TUI 插件 hub 写入的设置（plugin.yaml config_schema 声明的键）。
 
     存于 config.yaml ``plugins.entries.onebot-platform.settings``；读失败
-    返回空 dict（hub 未使用时零影响）。__init__ 一次性读取，改后需重启。
+    返回空 dict（hub 未使用时零影响）。过滤值为 ``None`` 的键（与
+    dashboard/plugin_api.py 视图一致，显式 null 视作未设置并回落 extra /
+    default）。__init__ 一次性读取，改后需重启。
     """
     try:
         from hermes_cli.config import load_config_readonly
@@ -4067,7 +4324,9 @@ def _hub_settings() -> Dict[str, Any]:
 
         entry = _plugin_settings_entry(load_config_readonly() or {}, "onebot-platform")
         settings = (entry or {}).get("settings")
-        return settings if isinstance(settings, dict) else {}
+        if not isinstance(settings, dict):
+            return {}
+        return {k: v for k, v in settings.items() if v is not None}
     except Exception as e:  # noqa: BLE001 - hub 未启用/配置不可读时不影响加载
         logger.debug("[onebot] hub settings unavailable: %s", e)
         return {}

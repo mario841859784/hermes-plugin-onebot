@@ -1267,3 +1267,30 @@ Hermes 网关就会把该文件当附件发出去并从正文中删掉该路径�
   `~/.local/bin/pytest tests/test_onebot_platform.py -q` →
   `271 passed, 1 skipped, 1 warning`（跳过项为 DejaVu 字体路径环境条件）；
   基线 268 passed / 1 skipped，新增 3 个用例全部通过。
+
+## 37. 新增：超阈值长回复支持合并转发模式（2027-01-02，v1.14.6）
+
+### 需求
+
+超过 `text_image_threshold` 的长回复原本只能渲染成 t2i 文字图卡片（图片内文字不可复制）。新增配置项 `long_reply_mode`（`image` / `forward`，默认 `image`），允许按需将超阈值长回复改发 QQ 合并转发聊天记录，同时保持默认 `image` 路径与既有行为完全一致。
+
+### 实现
+
+| 文件 | 改动 |
+|---|---|
+| `plugin.yaml` | 顶部 `description` 补充合并转发模式；`text_image_threshold` 标题/说明同步涵盖卡片与合并转发路径；`config_schema` 新增 `long_reply_mode`（`type: str`、`choices: [image, forward]`、`default: image`，带中文 label/description） |
+| `adapter.py` | 新增 `DEFAULT_LONG_REPLY_MODE="image"`、`LONG_REPLY_FORWARD_NODE_MAX_CHARS=2000` 与 `_split_long_reply_chunks`（按空行拆自然段落并清理段落前导纯空白行、保留首行缩进，单段超 2000 字按换行聚合切分，超长单行硬边界切分，不截断不丢正文）；`_hub_settings()` 统一过滤值为 `None` 的键，使显式 `null` 与 dashboard `/config` 视图一致回落 `extra`/`default`；`OneBotAdapter.__init__` 沿用 `extra = {**extra, **_hub_settings()}` 优先级读取 `long_reply_mode`（非法值告警并回退 `image`）；`send()` 在 `self._text_image_threshold > 0 and len(raw_content) > self._text_image_threshold` 且 `long_reply_mode == "forward"` 时，将 `strip_markdown` 纯文本按段组装 `node` 经群聊 `send_forward_msg` / 私聊 `send_private_forward_msg` 发送（`strip_markdown` 后为空时跳过 t2i 避免空白卡片）；统一校验 `fwd_data`（dict 或标量）提取的 `message_id`（过滤 `bool`/空串/纯空白，`int 0` 合法保留为 `"0"`）；移除 forward 提前返回路径上无效的 `_buf_sent_ids.append` 死代码；带 `media_segments` 时在转发成功后另发一条 `send_msg`（媒体发送失败记带 `chat_id` 与附件数的 warning、仍返回成功，避免网关重试导致正文重复）；forward 捕获 `TimeoutError`（30s 投递不确定窗口）时记 warning，不回退 t2i/纯文本也不发媒体，返回 `SendResult(success=False, error="OneBot <action> timed out after 30s (delivery uncertain)", retryable=False, raw_response={"permanent": True})`，由宿主 `_send_with_retry` 识别 `"timed out"` 后停止内联重试与纯文本回退，`permanent` 让 delivery ledger 放弃重投；非超时异常记 warning 并回退到 t2i 卡片 → 单条纯文本（均保留 `media_segments`），不重复发正文；成功收尾及空正文早退分支在 `is_final` 时均执行 `_recall_loop_buffer` + `_schedule_reaction_clear` |
+| `README.md` / `README.zh-CN.md` | 配置示例、扩展键说明表与长回复章节同步补充 `long_reply_mode` 说明，澄清聊天流仍永不拆多气泡（仅在合并转发记录内部按段拆节点），并明示媒体附件失败丢弃告警语义与 30s 超时不回退重发语义 |
+| `tests/test_onebot_platform.py` | 新增与完善 13 个 `test_long_reply_*` 测试函数（共 32 个参数化用例），覆盖默认 `image` 模式、私聊/群聊 `forward`（含 `strip_markdown`、151 字单节点、`uin` 回退链）、`fwd_data` 19 种形态 `message_id` 提取、超长多段与超长单行严格按序无重复无损拆分、前导空白行清理与缩进保留、阈值边界与 `0`/负数关闭、`TimeoutError` 不回退不发媒体且宿主 `_send_with_retry` 不重试、非超时失败回退 t2i/纯文本（含带媒体附件）、私聊与群聊带媒体另发及媒体失败 warning（含 `chat_id`/附件数）+ `is_final` 实际撤回与清回执、`strip_markdown` 后为空跳过 t2i 及空正文 `is_final` 清回执、`hub settings`（含 `"image"` 覆盖 `"forward"` 与显式 `null` 回落 `extra`）与 dashboard `/config` schema 校验 |
+| `plugin.yaml` / `adapter.py` `PLUGIN_VERSION` / `dashboard/manifest.json` / 版本断言测试 | `1.14.5` → `1.14.6` |
+
+### 验证
+
+- 在 `tests/` 目录清除 `HERMES_SESSION_*` 后执行全量测试（`pytest test_onebot_platform.py -q`）：`303 passed, 1 skipped`（交叉审核修复前 `280 passed, 1 skipped`，新增 23 个用例全部通过，0 failed；跳过项为 DejaVu 字体路径环境条件）。
+- 定向筛选 `pytest test_onebot_platform.py -q -k long_reply`：`32 passed, 272 deselected`。
+- 语法与格式检查：`python3 -m py_compile adapter.py tools.py onebot_utils.py` 与 `git diff --check` 均无报错。
+- 真实协议端（LLBot / NapCat）线上合并转发展示效果与极端大文本协议限制尚未做实网验证。
+
+### 补充修复：投递可靠性审核项（2027-01-02）
+
+针对静态审核指出的两项投递可靠性缺陷：`adapter.py` 新增 `OneBotDeliveryUncertain(RuntimeError)`，在 `_call_action()` 内改用单一 `asyncio.timeout(timeout)` 总截止时间同时覆盖 `ws.send_str()` 写入与回执 `fut` 等待（并对 `timeout <= 0` 提前报错、在 `finally` 统一清理 `_pending_actions` 并取消/回收未完成 future），清晰区分写入前失败/协议明确拒收（允许回退）与写后断连或总超时（投递不确定）；长回复合并转发分支同步捕获 `(TimeoutError, OneBotDeliveryUncertain)` 返回 `retryable=False` 且 `raw_response={"permanent": True}`（错误文案避开可重试关键词），并覆写 `_send_retry_is_final()` 确保宿主 `_send_with_retry` 不重试、不走纯文本回退。`tests/test_onebot_platform.py` 新增 3 组回归测试（覆盖写后断连不回退/不重试、卡死写入总超时约束与三阶段分类语义），全量测试 `306 passed, 1 skipped`（0 failed）。

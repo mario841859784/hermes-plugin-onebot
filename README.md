@@ -107,7 +107,8 @@ gateway:
         group_policy: open         # open | allowlist | disabled
         group_allow_from: []       # group ids when group_policy=allowlist
         admin_users: []            # admins; falls back to ONEBOT_ALLOWED_USERS
-        text_image_threshold: 150  # longer replies render as a text image
+        text_image_threshold: 150  # longer replies use the long-reply tier (0 disables)
+        long_reply_mode: image     # image (t2i card) | forward (merged chat record)
         image_max_size: 2048       # downscale inbound images (0 = keep as-is)
         image_attach_max: 3        # photos attached on their own per message
         image_grid: true           # stickers + extra photos -> one numbered grid
@@ -132,7 +133,8 @@ gateway:
 | `group_policy` | `open` | `open` / `allowlist` / `disabled` |
 | `group_allow_from` | `[]` | allowed group ids when `group_policy=allowlist` |
 | `admin_users` | `[]` | admin QQ ids; falls back to `ONEBOT_ALLOWED_USERS` |
-| `text_image_threshold` | `150` | t2i card threshold; `<=0` disables the card path. A legacy `split_length` key in existing configs is silently ignored — replies are never split |
+| `text_image_threshold` | `150` | long-reply threshold; `<=0` disables both card and forward tiers. A legacy `split_length` key in existing configs is silently ignored — replies are never split into multiple chat bubbles (in `forward` mode, paragraphs are split into nodes inside one merged forward record) |
+| `long_reply_mode` | `image` | delivery mode when reply exceeds `text_image_threshold`: `image` (default t2i text-image card) or `forward` (QQ merged forward chat record via `send_forward_msg` / `send_private_forward_msg`) |
 | `image_max_size` | `2048` | inbound image long-edge cap (px); `0` keeps originals |
 | `image_attach_max` | `3` | photos per message attached as their own image; the rest go into the grid |
 | `image_grid` | `true` | stitch stickers and photos beyond `image_attach_max` into one numbered grid image; `false` attaches every picture separately |
@@ -340,10 +342,12 @@ duplicated interim messages as identical bubbles). One threshold is
 user-configurable (`text_image_threshold` in the platform `extra` block):
 
 - **≤ `text_image_threshold`** (default 150) characters: sent as a single text message.
-- **> `text_image_threshold`**: rendered as a black-on-white text image (800 px wide, CJK-aware font fallback chain) and sent as a single image message. The card is capped at a total height of 8000 px — taller content aborts the render and falls back to the whole text as a single plain-text message (the same fallback as a failed render; no splitting).
+- **> `text_image_threshold`**: handled according to `long_reply_mode`:
+  - **`image` (default)**: rendered as a black-on-white text image (800 px wide, CJK-aware font fallback chain) and sent as a single image message. The card is capped at a total height of 8000 px — taller content aborts the render and falls back to the whole text as a single plain-text message (the same fallback as a failed render; no splitting).
+  - **`forward`**: sent as a single QQ merged forward chat record bubble (`send_forward_msg` in groups, `send_private_forward_msg` in private chats). The chat stream still never splits into multiple bubbles, while inside the merged forward record Markdown is stripped to copyable plain text and split into nodes by natural paragraphs (splitting oversized blocks at line / 2000-char boundaries without truncation). Media attachments, if any, are sent in a follow-up `send_msg`; if that attachment send fails after the forward succeeds, only a warning is logged — attachments are dropped without re-sending the body (returns success so the gateway does not retry and duplicate the forward). A forward timeout (30s) is treated as uncertain delivery and returns a non-retryable failure that is not queued for redelivery, without falling back to `image` or plain text (preventing duplicate sends if the bridge delivers late); non-timeout forward failures warn and fall back to the `image` card (and then to a single plain-text message if rendering fails or exceeds the cap).
 
-Set `text_image_threshold: 0` to disable the image path (everything is sent as a single text message);
-raise/lower the value to tune the trade-off between message count and card rendering.
+Set `text_image_threshold: 0` to disable the long-reply tier regardless of `long_reply_mode` (everything is sent as a single text message);
+raise/lower the value to tune the trade-off between message count and card/forward delivery.
 
 The text-image renderer is an AstrBot-style **element-based Markdown renderer**: bold / italic / strikethrough / inline code / code blocks / headers / quotes / lists and **tables** (AstrBot itself has no table element) are all drawn natively. Chinese typography rules are honored. Punctuation never starts a line (行首禁则), inline styles wrap as a whole line, literal `\\n` in plain text becomes a real line break (inside inline code it becomes a space; `\\\\n` is kept), and inline code uses a light-blue pill with a monospace font for Latin/digits and glyph-level fallback for CJK. When the reply target's nickname is known, the card gets an AstrBot-style blue top bar (`To <nickname>`, Klein blue #002FA7, white text at **twice the body font size**, ~68 px tall), matching AstrBot's card header proportions.
 
